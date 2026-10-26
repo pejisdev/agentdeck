@@ -72,6 +72,8 @@ function slotState(id, slot) {
   return 'idle';
 }
 const needsYou = (st) => st === 'perm' || st === 'ask' || st === 'attn';
+// Nombre d'emplacements d'un projet (réglable par projet, 4 par défaut)
+const slotsOf = (id) => { const p = S.projects.find((x) => x.id === id); return (p && p.slots) || (S.cfg && S.cfg.slots) || 4; };
 
 function ago(ts) {
   if (!ts) return '';
@@ -96,7 +98,7 @@ function renderProjects() {
   const hidden = filter ? items.filter((p) => !p.scratch && !S.status[p.id] && p.lastActivity < staleBefore) : [];
   const row = (p) => {
     const dots = h('div', { class: 'dots' });
-    for (let i = 0; i < S.cfg.slots; i++) dots.append(h('i', { class: 'dot ' + slotState(p.id, i) }));
+    for (let i = 0; i < slotsOf(p.id); i++) dots.append(h('i', { class: 'dot ' + slotState(p.id, i) }));
     return h('li', {
       class: (p.id === S.current ? 'active ' : '') + (S.done.has(p.id) ? 'done' : ''),
       title: p.path,
@@ -110,7 +112,7 @@ function renderProjects() {
   // Agent libre : toujours en tête, pas de croix, un + pour lancer un agent tout de suite
   if (scratch) {
     const dots = h('div', { class: 'dots' });
-    for (let i = 0; i < S.cfg.slots; i++) dots.append(h('i', { class: 'dot ' + slotState(scratch.id, i) }));
+    for (let i = 0; i < slotsOf(scratch.id); i++) dots.append(h('i', { class: 'dot ' + slotState(scratch.id, i) }));
     list.append(h('li', { class: 'scratch ' + (scratch.id === S.current ? 'active ' : '') + (S.done.has(scratch.id) ? 'done' : ''), title: 'Agents temporaires pour des demandes générales, hors projet', onclick: () => selectProject(scratch.id) },
       dots, h('div', { class: 'pname' }, h('b', {}, '⚡ Agent libre'), h('small', {}, 'demandes générales, hors projet')),
       h('button', { class: 'x plus', title: 'Lancer un agent libre', onclick: (e) => { e.stopPropagation(); startFreeAgent(scratch); } }, '+')));
@@ -119,7 +121,7 @@ function renderProjects() {
   if (recent.length) { list.append(h('li', { class: 'sep' }, 'Récents')); recent.forEach((p) => list.append(row(p))); }
   if (hidden.length) { list.append(h('li', { class: 'sep' }, 'Anciens / au repos')); hidden.forEach((p) => list.append(row(p))); }
   let waiting = 0;
-  for (const p of S.projects) for (let i = 0; i < S.cfg.slots; i++) if (needsYou(slotState(p.id, i))) waiting++;
+  for (const p of S.projects) for (let i = 0; i < slotsOf(p.id); i++) if (needsYou(slotState(p.id, i))) waiting++;
   document.title = (waiting ? `(${waiting}) ` : '') + 'Agent Deck';
 }
 
@@ -237,6 +239,15 @@ const TERM_THEME = {
   brightMagenta: '#dcb0ff', brightCyan: '#7fe0ec', brightWhite: '#ffffff',
 };
 
+// Liens cliqués dans un terminal. Avec windowsLinkHandler (config.json) et un poste Windows, ils partent vers le protocole
+// agentdeck-open: que public/windows/agentdeck-links.cmd confie à Firefox : sinon une appli installée par Brave ouvre tout dans Brave.
+function openLink(e, uri) {
+  if (S.cfg?.windowsLinkHandler && /Windows/.test(navigator.userAgent) && /^https?:\/\//i.test(uri)) { location.href = 'agentdeck-open:' + uri; return; }
+  const w = window.open();
+  if (w) { try { w.opener = null; } catch {} w.location.href = uri; }
+}
+const LINK_HANDLER = { activate: openLink }; // liens OSC 8
+
 class Pane {
   constructor(deck, slot) {
     this.deck = deck; this.slot = slot; this.term = null; this.ws = null; this.retry = 0; this.state = 'off';
@@ -267,7 +278,7 @@ class Pane {
   slotMenu() {
     if (this.menu) return this.closeMenu();
     if (!this.isRunning()) return;
-    const items = [...Array(S.cfg.slots).keys()].filter((i) => i !== this.slot).map((i) => {
+    const items = [...Array(this.deck.panes.length).keys()].filter((i) => i !== this.slot).map((i) => {
       const busy = this.deck.panes[i].isRunning();
       return h('button', { title: busy ? `Échanger avec l'agent ${i + 1}` : `Devenir l'agent ${i + 1}`, onclick: () => { this.closeMenu(); this.moveTo(i); } }, `${i + 1}${busy ? ' ⇄' : ''}`);
     });
@@ -368,11 +379,11 @@ class Pane {
     this.body.append(holder);
     const term = new Terminal({
       fontFamily: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace", fontSize: 13, lineHeight: 1.15,
-      theme: TERM_THEME, cursorBlink: true, allowProposedApi: true, scrollback: 2000, macOptionIsMeta: true,
+      theme: TERM_THEME, linkHandler: LINK_HANDLER, cursorBlink: true, allowProposedApi: true, scrollback: 2000, macOptionIsMeta: true,
     });
     this.fit = new FitAddon.FitAddon();
     term.loadAddon(this.fit);
-    term.loadAddon(new WebLinksAddon.WebLinksAddon());
+    term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
     try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch {}
     term.open(holder);
     // Rendu WebGL : bien plus léger que le rendu DOM pour les redessins permanents de Claude Code. Repli silencieux sinon.
@@ -383,7 +394,7 @@ class Pane {
       // Laisse passer nos raccourcis globaux
       if (e.type === 'keydown' && (e.ctrlKey || e.metaKey) && ['p', 'b'].includes(e.key.toLowerCase()) && !e.shiftKey) return false;
       if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'Space') return false;
-      if (e.type === 'keydown' && e.altKey && /^[1-4]$/.test(e.key)) return false;
+      if (e.type === 'keydown' && e.altKey && /^[1-9]$/.test(e.key)) return false;
       // Shift+Entrée : nouvelle ligne dans Claude Code. xterm.js enverrait un simple CR (indistinguable d'Entrée).
       // On envoie la touche encodée « CSI 13;2u » (protocole kitty, Shift+Entrée sans ambiguïté), que tmux
       // (extended-keys on) transmet à Claude. ESC+CR, l'ancien choix, pouvait être lu comme Échap puis Entrée.
@@ -475,15 +486,28 @@ class Deck {
     this.el = h('div', { class: 'deck', 'data-layout': S.layout });
     this.panes = [];
     this.shown = store.get('shown:' + id, [0, 1]);
-    for (let i = 0; i < S.cfg.slots; i++) { const p = new Pane(this, i); this.panes.push(p); this.el.append(p.el); }
+    this.setSlots(slotsOf(id), true);
     $('#decks').append(this.el);
     this.applyLayout();
   }
+  // Ajoute ou retire des emplacements en fin de grille (au-delà de 4, la grille défile)
+  setSlots(n, silent) {
+    while (this.panes.length < n) { const p = new Pane(this, this.panes.length); this.panes.push(p); this.el.append(p.el); }
+    while (this.panes.length > n) { const p = this.panes.pop(); p.teardown && p.teardown(); p.el.remove(); }
+    this.shown = this.shown.map((x) => (x < n ? x : 0));
+    if (this.shown[0] === this.shown[1]) this.shown = [0, Math.min(1, n - 1)];
+    if (!silent) this.applyLayout();
+  }
   applyLayout() {
+    let k = 0;
     this.panes.forEach((p) => {
       const on = p.isShown(); p.el.classList.toggle('shown', on); if (!on) p.sleep();
-      // Colonne = position dans « shown » (gauche, droite), pas le numéro de l'agent
-      p.el.style.gridColumn = S.layout === 'two' && on ? String(this.shown.indexOf(p.slot) + 1) : '';
+      // Colonne = position dans « shown » (gauche, droite), pas le numéro de l'agent ; les réduits se rangent
+      // par deux sous la ligne principale (sans ça la grille créerait des colonnes en plus)
+      if (S.layout === 'two') {
+        if (on) { p.el.style.gridColumn = String(this.shown.indexOf(p.slot) + 1); p.el.style.gridRow = '1'; }
+        else { p.el.style.gridColumn = String((k % 2) + 1); p.el.style.gridRow = String(2 + Math.floor(k / 2)); k++; }
+      } else { p.el.style.gridColumn = ''; p.el.style.gridRow = ''; }
     });
     if (!this.el.hidden) this.panes.forEach((p) => { p.update(); p.scheduleFit(); });
   }
@@ -507,6 +531,27 @@ class Deck {
   }
 }
 
+// Contrôle « nombre d'agents » dans l'en-tête du projet
+function renderSlotsCtl() {
+  const n = S.current ? slotsOf(S.current) : 0;
+  $('#slotsCtl').hidden = !S.current;
+  $('#slotsCount').textContent = n;
+  $('#slotsMinus').disabled = n <= 1; $('#slotsPlus').disabled = n >= ((S.cfg && S.cfg.maxSlots) || 12);
+}
+async function changeSlots(delta) {
+  const id = S.current; if (!id) return;
+  const n = slotsOf(id) + delta;
+  try {
+    const r = await api(`${P(id)}/slots`, { method: 'POST', body: { count: n } });
+    const p = S.projects.find((x) => x.id === id); if (p) p.slots = r.slots;
+    const d = S.decks.get(id); if (d) d.setSlots(r.slots);
+    renderSlotsCtl(); renderProjects();
+    if (delta > 0 && d) { const last = d.panes[d.panes.length - 1]; last.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }
+  } catch (e) { toast(e.message, true); }
+}
+$('#slotsMinus').addEventListener('click', () => changeSlots(-1));
+$('#slotsPlus').addEventListener('click', () => changeSlots(1));
+
 function setLayout(l) {
   S.layout = l; store.set('layout', l);
   document.querySelectorAll('#layoutSeg button').forEach((b) => b.classList.toggle('on', b.dataset.layout === l));
@@ -521,7 +566,7 @@ async function pollStatus() {
     S.now = r.now; S.status = r.sessions; S.resumable = r.resumable || {};
     // Agents qui passent en « à toi » (hook Stop / permission) hors du projet affiché : point bleu + notification
     for (const p of S.projects) {
-      for (let i = 0; i < S.cfg.slots; i++) {
+      for (let i = 0; i < slotsOf(p.id); i++) {
         const k = p.id + ':' + i, st = slotState(p.id, i), s = S.status[p.id] && S.status[p.id][i];
         const stamp = needsYou(st) && s.attention ? s.attention.kind + s.attention.at : null;
         if (stamp && S.prevBusy[k] !== stamp && (p.id !== S.current || document.hidden || (s.attention && s.attention.voice))) notifyDone(p, i, st);
@@ -702,8 +747,8 @@ async function openLogin(a) {
     : 'Ouvre le lien affiché dans ton navigateur, connecte-toi avec le compte voulu, puis colle le code ici.';
   $('#loginModal').hidden = false;
   const holder = $('#loginTerm'); holder.textContent = '';
-  const term = new Terminal({ fontFamily: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace", fontSize: 13, lineHeight: 1.15, theme: TERM_THEME, cursorBlink: true, scrollback: 500 });
-  const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.loadAddon(new WebLinksAddon.WebLinksAddon());
+  const term = new Terminal({ fontFamily: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace", fontSize: 13, lineHeight: 1.15, theme: TERM_THEME, linkHandler: LINK_HANDLER, cursorBlink: true, scrollback: 500 });
+  const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
   try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch {}
   term.open(holder); fit.fit(); loginTerm = term;
   try { await api(gh ? '/api/repos/login' : `/api/accounts/${a.key}/login`, { method: 'POST', body: { cols: term.cols, rows: term.rows } }); }
@@ -896,7 +941,9 @@ async function selectProject(id) {
   renderAccounts();
   $('.empty-state') && $('.empty-state').remove();
   if (!S.decks.has(id)) S.decks.set(id, new Deck(id));
+  else if (S.decks.get(id).panes.length !== slotsOf(id)) S.decks.get(id).setSlots(slotsOf(id));
   S.decks.forEach((d, k) => d.show(k === id));
+  renderSlotsCtl();
   renderProjects();
   showFiles(id);
   autoResume(id);
@@ -1259,10 +1306,10 @@ document.addEventListener('keydown', (e) => {
   else if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); voiceStart(); }
   else if (e.key === 'Escape' && !$('#voiceBar').hidden && document.activeElement === $('#voiceInput')) { voiceClose(); }
   else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveActive(); }
-  else if (e.altKey && /^[1-4]$/.test(e.key)) {
+  else if (e.altKey && /^[1-9]$/.test(e.key)) {
     e.preventDefault();
     const d = S.decks.get(S.current); const p = d && d.panes[Number(e.key) - 1];
-    if (p) { d.reveal(p.slot); p.setFocus(); if (p.term) p.term.focus(); }
+    if (p) { d.reveal(p.slot); p.setFocus(); if (p.term) p.term.focus(); p.el.scrollIntoView({ block: 'nearest' }); }
   }
 }, true);
 

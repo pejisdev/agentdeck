@@ -22,7 +22,8 @@ const CONFIG_FILE = path.join(DATA, 'config.json');
 const TOKEN_FILE = path.join(DATA, 'token');
 const TMUX_SOCK = 'agentdeck';
 const TMUX_CONF = path.join(__dirname, 'tmux.conf');
-const SLOTS = 4;
+const DEFAULT_SLOTS = 4; // emplacements par projet, ajustables projet par projet (config.projectSlots)
+const MAX_SLOTS = 12;
 const IGNORE = new Set(['.git', '.agentdeck', 'node_modules', '.next', 'dist', 'build', 'target', '__pycache__', '.venv', 'venv', '.cache', '.turbo', 'coverage', '.pnpm-store']);
 const PROJECT_MARKERS = ['.git', 'CLAUDE.md', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'requirements.txt', 'foundry.toml'];
 const MAX_FILE = 5 * 1024 * 1024;
@@ -51,6 +52,9 @@ const DEFAULT_CONFIG = {
   // Comptes Claude : « default » = ~/.claude ; les autres ont leur propre dossier (CLAUDE_CONFIG_DIR) sous ~/.claude-accounts
   accounts: [{ key: 'default', label: 'Principal' }],
   projectAccounts: {}, // chemin du projet -> clé du compte à utiliser
+  projectSlots: {},    // chemin du projet -> nombre d'emplacements (défaut 4, max 12) ; au-delà de 4 la grille défile
+  // Poste Windows : les liens des terminaux passent par le protocole agentdeck-open: (public/windows/agentdeck-links.cmd)
+  windowsLinkHandler: false,
   // Tous les agents démarrent SANS demande de permission (--dangerously-skip-permissions), c'est le défaut voulu.
   // commandOf() ajoute le drapeau même si une vieille config.json ne l'a pas.
   commands: [
@@ -79,6 +83,9 @@ config.parked = []; // 2026-10-08 : « au repos » abandonné, la croix ne fait 
 const accountDir = (a) => (a.key === 'default' ? path.join(HOME, '.claude') : path.join(ACCOUNTS_DIR, a.key));
 const getAccount = (key) => config.accounts.find((a) => a.key === key) || config.accounts[0];
 const projectAccount = (projectPath) => getAccount(config.projectAccounts[projectPath] || 'default');
+config.projectSlots ||= {};
+const slotsOf = (projectPath) => Math.max(1, Math.min(MAX_SLOTS, Number(config.projectSlots[projectPath]) || DEFAULT_SLOTS));
+const slotNames = (p) => Array.from({ length: slotsOf(p.path) }, (_, i) => sessionName(p.id, i));
 // Variables d'environnement à injecter dans la session tmux d'un compte
 const accountEnv = (a) => (a.key === 'default' ? [] : ['-e', 'CLAUDE_CONFIG_DIR=' + accountDir(a)]);
 
@@ -253,7 +260,7 @@ async function discoverProjects(force) {
     }
   }
   for (const p of config.extra) if (fs.existsSync(p)) add(p);
-  const list = await Promise.all([...found].map(async ([id, p]) => ({ id, path: p, name: path.basename(p), parked: config.parked.includes(p), account: projectAccount(p).key, lastActivity: await lastActivity(p) })));
+  const list = await Promise.all([...found].map(async ([id, p]) => ({ id, path: p, name: path.basename(p), parked: config.parked.includes(p), account: projectAccount(p).key, slots: slotsOf(p), lastActivity: await lastActivity(p) })));
   list.sort((a, b) => b.lastActivity - a.lastActivity);
   // Dossier supprimé mais agents encore en vie (ex. : Claude a effacé son propre projet) : on garde une entrée
   // fantôme pour pouvoir fermer ces agents depuis l'interface
@@ -267,7 +274,7 @@ async function discoverProjects(force) {
       list.push({ id: m[1], path: rec.project, name: path.basename(rec.project), missing: true, parked: false, account: projectAccount(rec.project).key, lastActivity: rec.startedAt || 0 });
     }
   } catch {}
-  list.unshift({ id: projId(SCRATCH), path: SCRATCH, name: 'Agent libre', scratch: true, parked: false, account: projectAccount(SCRATCH).key, lastActivity: await lastActivity(SCRATCH) });
+  list.unshift({ id: projId(SCRATCH), path: SCRATCH, name: 'Agent libre', scratch: true, parked: false, account: projectAccount(SCRATCH).key, slots: slotsOf(SCRATCH), lastActivity: await lastActivity(SCRATCH) });
   projectCache = { at: Date.now(), list };
   return list;
 }
@@ -468,7 +475,7 @@ async function restoreSlots() {
   const live = await listSessions();
   for (const [name, rec] of Object.entries(live)) {
     // sessions lancées avant cette fonctionnalité : on les adopte
-    const m = /^ad_([0-9a-f]{10})_(\d)$/.exec(name);
+    const m = /^ad_([0-9a-f]{10})_(\d+)$/.exec(name);
     if (!m || slotsState[name]) continue;
     const p = (await discoverProjects(true)).find((x) => x.id === m[1]);
     if (p) slotsState[name] = { project: p.path, slot: Number(m[2]), cmdKey: rec.command === 'claude' ? 'continue' : 'shell', sessionId: null, stopped: false };
@@ -531,7 +538,7 @@ const withProject = (fn) => wrap(async (req, res) => {
   return fn(req, res, p);
 });
 
-app.get('/api/config', (req, res) => res.json({ host: os.hostname(), slots: SLOTS, staleDays: config.staleDays, commands: config.commands.map(({ key, label }) => ({ key, label })), accounts: config.accounts, projectAccounts: config.projectAccounts, accountSwitch: config.accountSwitch, cloneRoot: cloneRoot(), voice: { ...config.voice, stt: !!secret('OPENAI_API_KEY'), tts: !!secret('OPENAI_API_KEY') } }));
+app.get('/api/config', (req, res) => res.json({ host: os.hostname(), slots: DEFAULT_SLOTS, maxSlots: MAX_SLOTS, staleDays: config.staleDays, commands: config.commands.map(({ key, label }) => ({ key, label })), accounts: config.accounts, projectAccounts: config.projectAccounts, accountSwitch: config.accountSwitch, windowsLinkHandler: !!config.windowsLinkHandler, cloneRoot: cloneRoot(), voice: { ...config.voice, stt: !!secret('OPENAI_API_KEY'), tts: !!secret('OPENAI_API_KEY') } }));
 
 app.get('/api/projects', wrap(async (req, res) => res.json(await discoverProjects(req.query.refresh === '1'))));
 
@@ -579,14 +586,14 @@ app.get('/api/status', wrap(async (req, res) => {
   const sessions = await listSessions();
   const out = {};
   for (const [name, s] of Object.entries(sessions)) {
-    const m = /^ad_([0-9a-f]{10})_(\d)$/.exec(name);
+    const m = /^ad_([0-9a-f]{10})_(\d+)$/.exec(name);
     if (!m) continue;
     const rec = slotsState[name];
     (out[m[1]] ||= {})[m[2]] = { ...s, account: (rec && rec.account) || 'default', attention: await readAttention(name) };
   }
   const resumable = {};
   for (const [name, rec] of Object.entries(slotsState)) {
-    const m = /^ad_([0-9a-f]{10})_(\d)$/.exec(name);
+    const m = /^ad_([0-9a-f]{10})_(\d+)$/.exec(name);
     if (m && !sessions[name] && currentSessionId(name, rec)) (resumable[m[1]] ||= {})[m[2]] = true;
   }
   res.json({ now: Date.now(), sessions: out, resumable });
@@ -943,14 +950,13 @@ async function voiceContext(currentId) {
   const lines = [];
   const withAgents = [], others = [];
   for (const p of projects) {
-    const names = Array.from({ length: SLOTS }, (_, i) => sessionName(p.id, i));
-    (names.some((n) => live[n]) ? withAgents : others).push(p);
+    (slotNames(p).some((n) => live[n]) ? withAgents : others).push(p);
   }
   lines.push(`Projet affiché à l'écran : ${currentId || 'aucun'}`);
   lines.push('', '## Projets avec agents en cours');
   for (const p of withAgents) {
     lines.push(`### ${p.name} (projectId=${p.id}, ${p.path})`);
-    for (let i = 0; i < SLOTS; i++) {
+    for (let i = 0; i < slotsOf(p.path); i++) {
       const n = sessionName(p.id, i);
       if (!live[n]) { lines.push(`- agent ${i + 1} (slot ${i}) : libre`); continue; }
       const s = live[n];
@@ -991,7 +997,7 @@ app.post('/api/voice/dispatch', wrap(async (req, res) => {
   const instruction = String(d.instruction || '').replace(/\s*\n+\s*/g, ' ').trim();
   if (d.action === 'send') {
     const name = sessionName(p.id, out.slot);
-    if (!(out.slot >= 0 && out.slot < SLOTS) || !(await hasSession(name))) { out.action = 'reply'; out.reply = `L'agent ${out.slot + 1} de ${p.name} ne tourne pas.`; return res.json(out); }
+    if (!(out.slot >= 0 && out.slot < slotsOf(p.path)) || !(await hasSession(name))) { out.action = 'reply'; out.reply = `L'agent ${out.slot + 1} de ${p.name} ne tourne pas.`; return res.json(out); }
     if (!instruction) { out.action = 'reply'; return res.json(out); }
     await tmux('send-keys', '-t', '=' + name + ':', '-l', instruction);
     await new Promise((r) => setTimeout(r, 150)); // laisse le TUI absorber le texte avant Entrée
@@ -1000,8 +1006,8 @@ app.post('/api/voice/dispatch', wrap(async (req, res) => {
     await clearAttention(name);
   } else if (d.action === 'start') {
     const live = await listSessions();
-    const slot = Array.from({ length: SLOTS }, (_, i) => i).find((i) => !live[sessionName(p.id, i)]);
-    if (slot == null) { out.action = 'reply'; out.reply = `Les 4 agents de ${p.name} sont déjà pris.`; return res.json(out); }
+    const slot = Array.from({ length: slotsOf(p.path) }, (_, i) => i).find((i) => !live[sessionName(p.id, i)]);
+    if (slot == null) { out.action = 'reply'; out.reply = `Les ${slotsOf(p.path)} agents de ${p.name} sont déjà pris.`; return res.json(out); }
     const name = sessionName(p.id, slot);
     const sid = crypto.randomUUID();
     const cmd = `${commandOf('claude')} --session-id ${sid}${instruction ? ' ' + shq(instruction) : ''}`;
@@ -1029,7 +1035,7 @@ app.post('/api/projects/:id/account', withProject(async (req, res, p) => {
 
 app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) => {
   const slot = Number(req.params.slot);
-  if (!(slot >= 0 && slot < SLOTS)) return res.status(400).json({ error: 'slot invalide' });
+  if (!(slot >= 0 && slot < slotsOf(p.path))) return res.status(400).json({ error: 'slot invalide' });
   const name = sessionName(p.id, slot);
   if (await hasSession(name)) return res.json({ ok: true, existing: true });
   let key = (req.body && req.body.cmd) || config.commands[0].key;
@@ -1066,12 +1072,12 @@ async function stopSlot(p, slot) {
   const sid = rec && currentSessionId(name, rec);
   if (sid) autoState.dismissed = [...new Set([...autoState.dismissed, sid])].slice(-500);
   const live = await listSessions();
-  if (!Array.from({ length: SLOTS }, (_, i) => sessionName(p.id, i)).some((n) => live[n])) autoState.suppressed = [...new Set([...autoState.suppressed, p.path])];
+  if (!slotNames(p).some((n) => live[n])) autoState.suppressed = [...new Set([...autoState.suppressed, p.path])];
   saveAuto();
 }
 async function stopProject(p) {
   const live = await listSessions();
-  for (let i = 0; i < SLOTS; i++) if (live[sessionName(p.id, i)]) await stopSlot(p, i);
+  for (let i = 0; i < slotsOf(p.path); i++) if (live[sessionName(p.id, i)]) await stopSlot(p, i);
 }
 
 // « Toi, t'es l'agent X maintenant » : renumérote un agent ; si la place est prise, les deux s'échangent.
@@ -1084,7 +1090,8 @@ async function renameSlot(x, y, slot) {
 }
 app.post('/api/projects/:id/slots/:slot/move', withProject(async (req, res, p) => {
   const from = Number(req.params.slot), to = Number(req.body && req.body.to);
-  if (!(from >= 0 && from < SLOTS) || !(to >= 0 && to < SLOTS)) return res.status(400).json({ error: 'emplacement invalide' });
+  const n = slotsOf(p.path);
+  if (!(from >= 0 && from < n) || !(to >= 0 && to < n)) return res.status(400).json({ error: 'emplacement invalide' });
   if (from === to) return res.json({ ok: true });
   const a = sessionName(p.id, from), b = sessionName(p.id, to);
   if (!(await hasSession(a))) return res.status(409).json({ error: `l'agent ${from + 1} ne tourne pas` });
@@ -1096,6 +1103,23 @@ app.post('/api/projects/:id/slots/:slot/move', withProject(async (req, res, p) =
   saveSlots();
   res.json({ ok: true });
   detachAll([a, b], 4011, 'renuméroté');
+}));
+
+// Nombre d'emplacements d'un projet. On ne peut pas descendre sous un agent qui tourne (ou une conversation à reprendre).
+app.post('/api/projects/:id/slots', withProject(async (req, res, p) => {
+  const count = Number(req.body && req.body.count);
+  if (!(count >= 1 && count <= MAX_SLOTS)) return res.status(400).json({ error: `entre 1 et ${MAX_SLOTS} agents` });
+  const live = await listSessions();
+  let used = 0;
+  for (let i = 0; i < MAX_SLOTS; i++) {
+    const name = sessionName(p.id, i);
+    if (live[name] || (slotsState[name] && !slotsState[name].stopped && currentSessionId(name, slotsState[name]))) used = i + 1;
+  }
+  if (count < used) return res.status(409).json({ error: `l'agent ${used} tourne encore : arrête-le d'abord` });
+  if (count === DEFAULT_SLOTS) delete config.projectSlots[p.path]; else config.projectSlots[p.path] = count;
+  saveConfig();
+  await discoverProjects(true);
+  res.json({ ok: true, slots: count });
 }));
 
 app.post('/api/projects/:id/slots/:slot/stop', withProject(async (req, res, p) => {
@@ -1111,11 +1135,11 @@ app.post('/api/projects/:id/autoresume', withProject(async (req, res, p) => {
   inflight.add(p.id);
   try {
     const live = await listSessions();
-    const names = Array.from({ length: SLOTS }, (_, i) => sessionName(p.id, i));
+    const names = slotNames(p);
     if (names.some((n) => live[n])) return res.json({ started: [] });
     const cands = await resumableConversations(p.path);
     const recent = cands.filter((c) => Date.now() - c.t < ar.days * 86400000);
-    const pick = (recent.length ? recent : cands.slice(0, 1)).slice(0, Math.min(ar.max, SLOTS));
+    const pick = (recent.length ? recent : cands.slice(0, 1)).slice(0, Math.min(ar.max, names.length));
     const started = [];
     for (let i = 0; i < pick.length; i++) {
       const { account } = await pickAccount(projectAccount(p.path));
@@ -1267,7 +1291,7 @@ async function onTerminal(ws, url) {
   } else {
     const p = await getProject(url.searchParams.get('project'));
     const slot = Number(url.searchParams.get('slot'));
-    if (!p || !(slot >= 0 && slot < SLOTS)) return ws.close(4004, 'introuvable');
+    if (!p || !(slot >= 0 && slot < slotsOf(p.path))) return ws.close(4004, 'introuvable');
     name = sessionName(p.id, slot); cwd = fs.existsSync(p.path) ? p.path : HOME;
   }
   if (!(await hasSession(name))) return ws.close(4010, 'pas de session');

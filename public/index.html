@@ -56,8 +56,13 @@
       <div class="seg" id="layoutSeg">
         <button data-layout="grid" title="Grille 2×2">▦</button>
         <button data-layout="two" title="2 colonnes (les 2 autres agents restent accessibles en bas)">◫</button>
-        <button data-layout="cols" title="4 colonnes">▥</button>
-        <button data-layout="rows" title="4 lignes">☰</button>
+        <button data-layout="cols" title="Colonnes">▥</button>
+        <button data-layout="rows" title="Lignes">☰</button>
+      </div>
+      <div class="seg" id="slotsCtl" title="Nombre d'agents de ce projet (au-delà de 4, la grille défile)" hidden>
+        <button id="slotsMinus" title="Retirer le dernier emplacement">−</button>
+        <span id="slotsCount" class="mono">4</span>
+        <button id="slotsPlus" title="Ajouter un emplacement">+</button>
       </div>
       <button id="micBtn" class="ghost icon" title="Contrôle vocal (Ctrl+Shift+Espace) : parle, un dispatcher envoie la consigne au bon agent">🎙</button>
       <button id="toggleFiles" class="ghost icon" title="Afficher/masquer les fichiers (Ctrl+B)">◧</button>

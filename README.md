@@ -55,6 +55,10 @@ Everything lives in `data/` (git-ignored):
 
 Useful environment variables: `PORT` (default 7700), `HOST` (default 127.0.0.1).
 
+### Opening terminal links in another browser (Windows)
+
+A web page always opens links in the browser that shows it, so an Agent Deck installed as an app from Brave or Chrome opens every link there. To send them to Firefox instead, set `"windowsLinkHandler": true` in `data/config.json`, restart the service, then on the Windows PC download and run `http://localhost:7700/windows/agentdeck-links.cmd` once. It registers an `agentdeck-open:` protocol for the current user that hands the link to Firefox. The browser asks once to allow it. Other clients (Linux, macOS, phone) keep the normal behaviour.
+
 ## Security notes
 
 - **Agents are launched with `--dangerously-skip-permissions` by default.** This is deliberate: the cockpit is meant for unattended work on a dedicated VPS. Don't run it on a machine holding anything you're not ready to let an agent touch. You can change the commands in `data/config.json`.
