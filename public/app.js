@@ -269,6 +269,11 @@ class Pane {
     this.el.addEventListener('dragover', (e) => { if (hasSlot(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; this.el.classList.add('drop-slot'); } });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('drop-slot'));
     this.el.addEventListener('drop', (e) => { if (!hasSlot(e)) return; e.preventDefault(); this.el.classList.remove('drop-slot'); const from = Number(e.dataTransfer.getData(SLOT_DND)); if (from !== this.slot) this.deck.panes[from].moveTo(this.slot); });
+    // Glisser-déposer de fichiers sur le terminal : envoyé comme un collage. Posé ici, une seule fois : dans ensureTerm(),
+    // relancé à chaque réveil du deck, les écouteurs s'empilaient et un dépôt envoyait le fichier N fois (2026-11-28).
+    this.el.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); this.el.classList.add('drop'); } });
+    this.el.addEventListener('dragleave', () => this.el.classList.remove('drop'));
+    this.el.addEventListener('drop', (e) => { this.el.classList.remove('drop'); if (!hasFiles(e)) return; e.preventDefault(); this.pasteFiles([...e.dataTransfer.files]); });
     this.el.addEventListener('mousedown', () => this.setFocus(), true);
     new ResizeObserver(() => this.scheduleFit()).observe(this.body);
     this.showPlaceholder();
@@ -415,10 +420,6 @@ class Pane {
       e.preventDefault(); e.stopPropagation();
       this.pasteFiles(items.map((it) => it.getAsFile()).filter(Boolean));
     }, true);
-    // Glisser-déposer de fichiers sur le terminal : même chose
-    this.el.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); this.el.classList.add('drop'); } });
-    this.el.addEventListener('dragleave', () => this.el.classList.remove('drop'));
-    this.el.addEventListener('drop', (e) => { this.el.classList.remove('drop'); if (!hasFiles(e)) return; e.preventDefault(); this.pasteFiles([...e.dataTransfer.files]); });
     term.textarea && term.textarea.addEventListener('focus', () => this.setFocus());
     this.term = term;
     document.fonts && document.fonts.ready.then(() => this.scheduleFit());
