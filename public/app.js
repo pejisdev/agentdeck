@@ -1013,7 +1013,7 @@ function renderTree() {
         onclick: () => (e.dir ? toggleDir(rel) : openFile(rel)),
       }, h('span', { class: 'tw' }, e.dir ? (open ? '▾' : '▸') : ''), h('span', { class: 'ic' }, e.dir ? '' : fileIcon(e.name)),
         h('span', { class: 'nm' }, e.name),
-        e.dir ? null : h('button', { class: 'dl', title: 'Télécharger', onclick: (ev) => { ev.stopPropagation(); downloadFile(rel); } }, '⤓'),
+        h('button', { class: 'dl', title: e.dir ? 'Télécharger le dossier (.zip)' : 'Télécharger', onclick: (ev) => { ev.stopPropagation(); e.dir ? downloadDir(rel) : downloadFile(rel); } }, '⤓'),
         code ? h('span', { class: 'gs' }, code) : null));
       if (open) walk(rel, depth + 1);
     }
@@ -1213,6 +1213,13 @@ function downloadFile(rel) {
   const fs = FS(); if (!fs) return;
   const a = h('a', { href: `${P(fs.id)}/raw?${q({ path: rel, download: 1 })}`, download: rel.split('/').pop() });
   document.body.append(a); a.click(); a.remove();
+}
+// Dossier : le serveur l'envoie en .zip généré à la volée
+function downloadDir(rel) {
+  const fs = FS(); if (!fs) return;
+  const a = h('a', { href: `${P(fs.id)}/zip?${q({ path: rel })}`, download: rel.split('/').pop() + '.zip' });
+  document.body.append(a); a.click(); a.remove();
+  toast(`Préparation de ${rel.split('/').pop()}.zip…`);
 }
 function curPathOf(model) { return model.uri.path.split('/').slice(2).join('/'); }
 

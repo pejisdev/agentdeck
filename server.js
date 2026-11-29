@@ -12,7 +12,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 
 const HOME = os.homedir();
 const PORT = Number(process.env.PORT) || 7700;
@@ -1247,6 +1247,36 @@ app.get('/api/projects/:id/raw', withProject(async (req, res, p) => {
   // ?download=1 : téléchargement forcé, avec le vrai nom de fichier (même pour les images/PDF que le navigateur afficherait)
   if (req.query.download) res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(abs))}`);
   fs.createReadStream(abs).on('error', () => res.status(404).end()).pipe(res);
+}));
+
+// Dossier entier en .zip, généré à la volée : python3 zipfile écrit en flux sur stdout, sans fichier temporaire ni
+// dépendance (pas de binaire zip sur la machine). Mêmes dossiers ignorés que l'arborescence (node_modules, .git…),
+// liens symboliques sautés (ils peuvent pointer hors du projet), images/vidéos/archives stockées sans recompression.
+const ZIP_PY = `
+import os, sys, json, zipfile
+root, ign = sys.argv[1], set(json.loads(sys.argv[2]))
+base = os.path.basename(root.rstrip('/'))
+packed = {'png','jpg','jpeg','gif','webp','avif','mp4','webm','mov','mkv','mp3','m4a','ogg','opus','zip','gz','tgz','xz','zst','7z','rar','pdf','woff2'}
+with zipfile.ZipFile(sys.stdout.buffer, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in ign and not os.path.islink(os.path.join(d, x)))
+        for f in sorted(files):
+            a = os.path.join(d, f)
+            if os.path.islink(a) or not os.path.isfile(a): continue
+            ct = zipfile.ZIP_STORED if f.rsplit('.', 1)[-1].lower() in packed else zipfile.ZIP_DEFLATED
+            try: z.write(a, os.path.join(base, os.path.relpath(a, root)), compress_type=ct)
+            except OSError as e: print(e, file=sys.stderr)
+`;
+app.get('/api/projects/:id/zip', withProject(async (req, res, p) => {
+  const abs = resolveIn(p.path, req.query.path);
+  if (!(await fsp.stat(abs)).isDirectory()) return res.status(400).json({ error: 'pas un dossier' });
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(abs) + '.zip')}`);
+  const py = spawn('python3', ['-I', '-c', ZIP_PY, abs, JSON.stringify([...IGNORE])], { stdio: ['ignore', 'pipe', 'pipe'] });
+  py.stdout.pipe(res);
+  py.stderr.on('data', (d) => console.error('zip', p.path, String(d).trim()));
+  py.on('error', (e) => { console.error('zip', e.message); res.destroy(); });
+  res.on('close', () => { if (py.exitCode === null) py.kill(); }); // téléchargement annulé
 }));
 
 app.put('/api/projects/:id/file', withProject(async (req, res, p) => {
