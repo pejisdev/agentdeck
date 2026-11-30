@@ -462,11 +462,17 @@ async function resumableConversations(project) {
 
 const resumeCmd = (key, sid, project) => `${baseCmd(key === 'continue' ? 'claude' : key)} ${hasTranscript(project, sid) ? '--resume' : '--session-id'} ${sid}`;
 
+// Agents laissés seuls des heures : même en --dangerously-skip-permissions, Claude Code s'arrête sur « can't be sure it
+// read this command the way the shell will… » dès qu'il ne sait pas analyser une commande (gros heredoc), et attend
+// une réponse indéfiniment. Cette variable (doc : code.claude.com/docs/en/permission-modes) lève ces arrêts ; la
+// protection contre les rm catastrophiques est reprise par ~/.claude/hooks/rm-guard.py (refus sans question).
+// Ne fonctionne que s'il n'y a aucun hook PermissionRequest dans les réglages (2026-11-30).
+const UNATTENDED_ENV = ['-e', 'CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1'];
 async function spawnSlot(name, cwd, cmd, size = {}, account = getAccount('default')) {
   await clearAttention(name);
   const cols = Math.max(20, Math.min(500, Number(size.cols) || 160));
   const rows = Math.max(5, Math.min(200, Number(size.rows) || 40));
-  await tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', String(cols), '-y', String(rows), '-e', 'AGENTDECK_SESSION=' + name, '-e', 'AGENTDECK_ACCOUNT=' + account.key, ...accountEnv(account), 'bash', '-l');
+  await tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', String(cols), '-y', String(rows), '-e', 'AGENTDECK_SESSION=' + name, '-e', 'AGENTDECK_ACCOUNT=' + account.key, ...UNATTENDED_ENV, ...accountEnv(account), 'bash', '-l');
   if (cmd) await tmux('send-keys', '-t', '=' + name + ':', cmd, 'Enter');
 }
 
