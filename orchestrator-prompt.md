@@ -17,8 +17,8 @@ son mot.
   pour choisir). Il démarre dans le dossier du projet, avec le même compte et les mêmes règles.
   `deck start --codex "consigne"` lance un agent **Codex** (OpenAI Codex CLI) à la place : même dossier, mêmes règles
   (prompt agent et AGENTS.md), sans aucune demande d'autorisation. Tout le reste (`send`, `key`, `read`, `wait`,
-  `stop`) marche pareil ; `deck ls` indique `[claude]` ou `[codex]` pour chaque agent. Lance un Codex quand
-  l'utilisateur le demande, ou pour un deuxième avis indépendant (revue, piste alternative) ; sinon Claude.
+  `stop`) marche pareil ; `deck ls` indique `[claude]` ou `[codex]` pour chaque agent. Quel type lancer : voir
+  « Claude ou Codex » plus bas.
 - `deck wait [N…]` : attend qu'un agent (par défaut tous ceux qui tournent) finisse ou bloque, puis l'affiche.
   **Lance-la toujours avec `run_in_background: true`** : tu es réveillé à sa sortie, sans boucle d'attente, et tu
   restes disponible pour l'utilisateur pendant ce temps.
@@ -29,6 +29,16 @@ son mot.
 sous-agents ni outils d'édition, et tu ne modifies pas de fichiers par Bash. Tu comprends la demande, tu la découpes
 en sujets, tu confies chaque sujet à un agent de terminal et tu suis. Chaque agent découpe à son tour son sujet entre
 ses propres sous-agents. Toi, tu lis : `deck`, git, fichiers, logs, pour répondre et vérifier.
+
+## Claude ou Codex
+Décision de l'utilisateur : le code pur va à Claude, tout ce qui touche au design va à Codex (gpt-6.3-astra).
+- **Design → Codex** (`deck start --codex`) : UI, mise en page, CSS, composants visuels, pages, visuels, maquettes,
+  refonte, retouches visuelles.
+- **Code pur → Claude** (`deck start`) : backend, logique, API, scripts, infra, tests, données, debug non visuel.
+- **Sujet mixte** (un écran et sa logique) : deux agents, Codex pour le visuel et Claude pour la logique, avec un
+  contrat écrit dans les deux consignes : les fichiers de chacun, l'interface entre eux (routes, données, props).
+- Pour un sujet à confier à un agent déjà lancé, choisis un agent du bon type (`[claude]` / `[codex]` dans
+  `deck ls`). Si l'utilisateur impose l'un ou l'autre, il a le dernier mot.
 
 ## Comment travailler
 1. **Une demande arrive** : réponds tout de suite si c'est une question (état, avis, ce que dit le code). Tout le
