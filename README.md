@@ -2,17 +2,20 @@
 
 A self-hosted web cockpit to run several [Claude Code](https://claude.com/claude-code) agents per project on a VPS, from any browser.
 
-Projects on the left, up to four agents per project in the middle, a file tree and editor on the right. Agents live in tmux sessions, so they survive page reloads, server restarts and even reboots.
+Projects on the left, up to 24 agents per project in the middle, a file tree and editor on the right. Agents live in tmux sessions, so they survive page reloads, server restarts and even reboots.
 
 > The interface is currently in French. Contributions for i18n are welcome.
 
 ## Features
 
-- **Up to 4 agents per project**, each in its own terminal, with resume of previous conversations.
+- **Up to 24 agents per project** (4 by default, adjustable per project), each in its own terminal, with resume of previous conversations.
 - **Persistent sessions**: agents run in tmux and keep working while you're away. Reopen the browser and pick up where they are.
 - **Attention badges and notifications** when an agent finishes or waits for an answer.
-- **Several Claude accounts** with plan usage bars (same data as `/usage` in Claude Code) and optional automatic switch when one account is saturated.
-- **GitHub integration** (`gh`): clone any repo you have access to in one click, or create a new repo straight from the UI.
+- **Team view**: one card per agent (Agent Deck number ↔ Claude session name, state, task, last exchanges) and a live feed of the messages agents send each other, across one project or all of them. Click a party to jump to that agent.
+- **Task label in each agent header**: Haiku sums up what the agent is working on (refreshed every few prompts); click it to write your own.
+- **Claude and Codex side by side**: each slot can run Claude Code or [OpenAI Codex CLI](https://github.com/openai/codex) (tested with 0.177.4), with the same unattended mode, agent prompt, state badges, resume after restart, task label, team view and `deck` commands. A badge in each terminal header says which one runs. Several Codex accounts (one `CODEX_HOME` each, under `~/.codex-accounts`), signed in with the device-code flow, with plan usage read from Codex itself. See "How Codex is launched" below.
+- **Several Claude accounts** with plan usage bars (same data as `/usage` in Claude Code); each agent is pinned to the account you chose, never switched automatically.
+- **GitHub integration** (`gh`): clone any repo you have access to in one click, accept pending repository invitations, or create a new repo straight from the UI. Each project's top bar has a one-click **Invite** button that adds your usual collaborator to the project's GitHub repo (your most frequent collaborator by default, or the `invitee` handle set in `data/config.json`).
 - **Free agent**: a scratch space for general questions, outside any project.
 - **File tree + Monaco editor** with git status and diff view; upload files by drag and drop.
 - **Paste or drop files into a terminal**: the file lands in the project and its path is typed for the agent.
@@ -70,6 +73,15 @@ A web page always opens links in the browser that shows it, so an Agent Deck ins
 - `server.js`: Express + WebSocket server. Spawns `tmux` sessions on a dedicated socket (`agentdeck`), attaches them to the browser through `node-pty` and xterm.js.
 - `hooks/`: small Claude Code hooks, installed into `~/.claude/settings.json` at startup, that report agent state (working / waiting / done) and the current conversation id.
 - `public/`: vanilla JS front end, no build step.
+
+## How Codex is launched
+
+`codex --dangerously-bypass-approvals-and-sandbox --no-daemon -C <project>` plus `-c` overrides: the agent prompt as
+`developer_instructions` (added to Codex's own instructions), the project marked trusted (no trust screen), the update
+check off, a terminal title carrying the run state (`Working` / `Ready` / `Action Required`, read by Agent Deck), and
+Agent Deck's state hooks (SessionStart, UserPromptSubmit, Stop) together with their trust hashes. These hooks live in the
+`-c` layer, so Agent Deck never writes to `~/.codex/config.toml`. Conversations are read from
+`$CODEX_HOME/sessions/**/rollout-*.jsonl` and resumed with `codex resume <id>`. Code: `codex.js`.
 
 ## License
 

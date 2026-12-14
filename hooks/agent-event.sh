@@ -4,6 +4,8 @@
 #   permission : autorisation en attente     question : l'agent te pose une question (AskUserQuestion)
 #   done       : tour terminé, l'agent attend   working : tu as répondu / un outil tourne
 # Pour « done », garde un extrait du dernier message de l'agent (retour vocal) ; pour « question », l'intitulé.
+# Chaque demande envoyée (UserPromptSubmit) est aussi journalisée dans data/prompts/<conversation> : le serveur
+# en tire, via Haiku, la consigne affichée en gros dans l'en-tête de l'agent.
 # Sans effet hors d'Agent Deck.
 # Toujours exit 0 pour ne jamais gêner Claude.
 [ -n "$AGENTDECK_SESSION" ] || exit 0
@@ -14,14 +16,25 @@ if [ -n "$TMUX" ] && [ -n "$TMUX_PANE" ]; then
   s=$(timeout 2 tmux -S "${TMUX%%,*}" display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null) && [ -n "$s" ] && sess="$s"
 fi
 case "$sess" in *[!A-Za-z0-9_-]*|"") exit 0 ;; esac
-dir="$(cd "$(dirname "$0")/.." && pwd)/data/events"
+data="$(cd "$(dirname "$0")/.." && pwd)/data"
+dir="$data/events"
 mkdir -p "$dir"
 now=$(date +%s%3N)
 msg='""'
+in=$(cat 2>/dev/null)
+jqq() { printf '%s' "$in" | timeout 3 jq "$@" 2>/dev/null; }
 if command -v jq >/dev/null; then
   case "$1" in
-    done) msg=$(timeout 3 jq -c '(.last_assistant_message // "") | tostring | .[0:1200]' 2>/dev/null) || msg='""' ;;
-    question) msg=$(timeout 3 jq -c '[.tool_input.questions[]?.question // empty] | join(" — ") | .[0:1200]' 2>/dev/null) || msg='""' ;;
+    done) msg=$(jqq -c '(.last_assistant_message // "") | tostring | .[0:1200]') || msg='""' ;;
+    question) msg=$(jqq -c '[.tool_input.questions[]?.question // empty] | join(" — ") | .[0:1200]') || msg='""' ;;
+    working)
+      if [ "$(jqq -r '.hook_event_name // ""')" = UserPromptSubmit ]; then
+        sid=$(jqq -r '.session_id // ""')
+        case "$sid" in *[!0-9a-f-]*|"") ;; *)
+          mkdir -p "$data/prompts"
+          line=$(jqq -c "{at:$now, prompt:((.prompt // \"\") | tostring | .[0:400])}") && [ -n "$line" ] && printf '%s\n' "$line" >> "$data/prompts/$sid"
+        ;; esac
+      fi ;;
   esac
   [ -n "$msg" ] || msg='""'
 fi

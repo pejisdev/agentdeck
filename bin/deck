@@ -1,0 +1,198 @@
+#!/usr/bin/env -S node --no-warnings
+'use strict';
+// deck : piloter les agents d'un projet Agent Deck depuis un terminal (surtout depuis le Main, l'orchestrateur).
+// Parle au cockpit local avec le cookie de data/token. Le projet vient de $AGENTDECK_PROJECT (sessions lancées par
+// Agent Deck), sinon de --project <id|nom>, sinon du dossier courant.
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+
+const BASE = process.env.AGENTDECK_URL || 'http://127.0.0.1:7700';
+const TOKEN = (() => { try { return fs.readFileSync(path.join(__dirname, '..', 'data', 'token'), 'utf8').trim(); } catch { return ''; } })();
+
+const HELP = `deck — piloter les agents du projet
+
+  deck ls                      état, consigne et dernier message de chaque agent
+  deck read N [--n 4]          derniers échanges de l'agent N (demandes et réponses)
+  deck read N --screen [--lines 80]   écran brut de son terminal
+  deck send N "texte"          écrit à l'agent N (préfixe [Main]) ; "-" lit le texte sur l'entrée standard
+  deck key N 1 [Enter …]       touches brutes (menu de permission, choix numéroté, Escape)
+  deck start "consigne" [--slot N] [--codex]   lance un nouvel agent (Claude, ou Codex avec --codex) avec cette consigne
+  deck wait [N …] [--timeout 3600]    attend qu'un agent finisse ou bloque (à lancer en arrière-plan)
+  deck stop N                  arrête l'agent N
+Options : --project <id|nom>`;
+
+function request(method, url, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url, BASE);
+    const data = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    // http.request direct : 127.0.0.1 ne doit pas passer par le proxy de sortie
+    const req = http.request(u, { method, headers: { cookie: 'ad_token=' + encodeURIComponent(TOKEN), ...(data ? { 'content-type': 'application/json', 'content-length': data.length } : {}) } }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (buf += c));
+      res.on('end', () => {
+        let j; try { j = JSON.parse(buf); } catch { j = { error: buf.slice(0, 200) }; }
+        if (res.statusCode >= 400) reject(new Error(j.error || 'HTTP ' + res.statusCode)); else resolve(j);
+      });
+    });
+    req.on('error', (e) => reject(new Error(`cockpit injoignable (${BASE}) : ${e.message}`)));
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+const BOOL = new Set(['screen', 'codex', 'claude']);
+function parse(argv) {
+  const pos = [], opt = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) { const k = a.slice(2); const v = argv[i + 1]; if (v !== undefined && !v.startsWith('--') && !BOOL.has(k)) { opt[k] = v; i++; } else opt[k] = true; }
+    else pos.push(a);
+  }
+  return { pos, opt };
+}
+
+async function projectId(opt) {
+  const want = opt.project || process.env.AGENTDECK_PROJECT;
+  const list = await request('GET', '/api/projects');
+  if (want) {
+    const p = list.find((x) => x.id === want) || list.find((x) => x.name.toLowerCase() === String(want).toLowerCase());
+    if (!p) throw new Error(`projet introuvable : ${want}`);
+    return p.id;
+  }
+  const cwd = fs.realpathSync(process.cwd());
+  const p = list.filter((x) => cwd === x.path || cwd.startsWith(x.path + '/')).sort((a, b) => b.path.length - a.path.length)[0];
+  if (!p) throw new Error('aucun projet Agent Deck pour ce dossier (--project <id|nom>)');
+  return p.id;
+}
+
+const LABEL = { busy: 'travaille', attn: 'a fini, attend', perm: 'attend une autorisation', ask: 'pose une question', idle: 'en attente', off: 'libre' };
+const one = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+const ago = (t, now) => { if (!t) return ''; const m = Math.round((now - t) / 60000); return m < 1 ? "à l'instant" : m < 60 ? `il y a ${m} min` : `il y a ${Math.round(m / 60)} h`; };
+
+function line(a, now) {
+  const who = a.n === 'main' ? 'Main' : `Agent ${a.n}`;
+  if (!a.running) return `${who.padEnd(9)} libre${a.resumable ? ' (une conversation peut être reprise)' : ''}`;
+  let s = `${who.padEnd(9)} ${a.state.padEnd(5)} ${LABEL[a.state]}`;
+  if (a.state !== 'busy' && a.attention) s += ` (${ago(a.attention.at, now)})`;
+  const kind = a.agent || (a.command === 'claude' ? 'claude' : 'shell');
+  s += kind === 'shell' ? ` [shell${a.command && a.command !== 'bash' ? ' : ' + a.command : ''}]` : ` [${kind}]`;
+  if (a.task) s += `\n          sujet : ${one(a.task, 140)}`;
+  if (a.attention && a.attention.message) s += `\n          ${a.state === 'ask' ? 'question' : 'dernier message'} : ${one(a.attention.message, 400)}`;
+  return s;
+}
+
+async function cmdLs(id) {
+  const r = await request('GET', `/api/projects/${id}/agents`);
+  console.log(`Projet ${r.project.name} (${r.project.path})`);
+  for (const a of r.agents) console.log(line(a, r.now));
+}
+
+const slotOf = (n) => {
+  const k = Number(n);
+  if (!Number.isInteger(k) || k < 1) throw new Error(`numéro d'agent invalide : ${n}`);
+  return k - 1;
+};
+
+async function cmdRead(id, pos, opt) {
+  const slot = slotOf(pos[0]);
+  if (opt.screen) {
+    const r = await request('GET', `/api/projects/${id}/slots/${slot}/read?mode=screen&lines=${Number(opt.lines) || 80}`);
+    return console.log(r.screen);
+  }
+  const r = await request('GET', `/api/projects/${id}/slots/${slot}/read?n=${Number(opt.n) || 4}`);
+  if (!r.items.length) return console.log('(conversation vide)');
+  for (const it of r.items) console.log(`--- ${it.role === 'agent' ? `agent ${slot + 1}` : 'demande reçue'}${it.at ? ' · ' + new Date(it.at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) : ''}\n${it.text}\n`);
+}
+
+async function cmdSend(id, pos) {
+  const slot = slotOf(pos[0]);
+  let text = pos.slice(1).join(' ');
+  if (text === '-' || (!text && !process.stdin.isTTY)) text = fs.readFileSync(0, 'utf8');
+  if (!text.trim()) throw new Error('texte vide');
+  await request('POST', `/api/projects/${id}/slots/${slot}/send`, { text });
+  console.log(`Envoyé à l'agent ${slot + 1}.`);
+}
+
+async function cmdKey(id, pos) {
+  const slot = slotOf(pos[0]);
+  if (pos.length < 2) throw new Error('quelles touches ?');
+  await request('POST', `/api/projects/${id}/slots/${slot}/send`, { keys: pos.slice(1) });
+  console.log(`Touches envoyées à l'agent ${slot + 1} : ${pos.slice(1).join(' ')}`);
+}
+
+async function cmdStart(id, pos, opt) {
+  let instruction = pos.join(' ');
+  if (instruction === '-' || (!instruction && !process.stdin.isTTY)) instruction = fs.readFileSync(0, 'utf8');
+  const r = await request('GET', `/api/projects/${id}/agents`);
+  let slot;
+  if (opt.slot) {
+    slot = slotOf(opt.slot);
+    if (!r.agents[slot]) throw new Error(`l'agent ${opt.slot} n'existe pas (${r.agents.length} emplacements)`);
+    if (r.agents[slot].running) throw new Error(`l'agent ${opt.slot} tourne déjà : deck send ${opt.slot} "…"`);
+  } else {
+    // Emplacement libre sans conversation à reprendre d'abord, pour ne pas écraser une reprise possible
+    const free = r.agents.filter((a) => !a.running);
+    const pick = free.find((a) => !a.resumable) || free[0];
+    if (!pick) throw new Error(`les ${r.agents.length} emplacements sont occupés : agrandis la grille (+ dans l'en-tête) ou réutilise un agent avec deck send`);
+    slot = pick.slot;
+  }
+  const cmd = opt.codex ? 'codex' : 'claude';
+  await request('POST', `/api/projects/${id}/slots/${slot}/start`, { cmd, instruction: instruction.trim() || undefined });
+  console.log(`Agent ${slot + 1} (${cmd === 'codex' ? 'Codex' : 'Claude'}) lancé${instruction.trim() ? ' avec la consigne' : ''}.`);
+}
+
+async function cmdStop(id, pos) {
+  const slot = slotOf(pos[0]);
+  await request('POST', `/api/projects/${id}/slots/${slot}/stop`);
+  console.log(`Agent ${slot + 1} arrêté.`);
+}
+
+const NEEDS = new Set(['attn', 'perm', 'ask']);
+async function cmdWait(id, pos, opt) {
+  const timeout = (Number(opt.timeout) || 3600) * 1000;
+  const start = Date.now();
+  const first = await request('GET', `/api/projects/${id}/agents`);
+  const watch = (pos.length ? pos.map(slotOf) : first.agents.filter((a) => a.state === 'busy').map((a) => a.slot)).filter((s) => first.agents[s] && first.agents[s].running);
+  if (!watch.length) return console.log(pos.length ? `Aucun de ces agents ne tourne : rien à attendre.` : 'Aucun agent ne travaille en ce moment : rien à attendre.');
+  // Agents nommés qui ont déjà fini ou bloquent : deck send efface le signal, donc il est forcément postérieur à l'envoi
+  const ready = pos.length ? first.agents.filter((a) => watch.includes(a.slot) && a.running && NEEDS.has(a.state)) : [];
+  if (ready.length) return console.log(ready.map((a) => line(a, first.now)).join('\n') + '\n\n→ deck read N pour le détail.');
+  const was = Object.fromEntries(first.agents.map((a) => [a.slot, a]));
+  console.error(`Attente des agents ${watch.map((s) => s + 1).join(', ')}…`);
+  for (;;) {
+    await new Promise((r) => setTimeout(r, 3000));
+    let r;
+    try { r = await request('GET', `/api/projects/${id}/agents`); } catch { continue; }
+    const events = [];
+    for (const slot of watch) {
+      const a = r.agents[slot], b = was[slot];
+      if (!a) continue;
+      if (b && b.running && !a.running) events.push(`Agent ${slot + 1} s'est arrêté.`);
+      // Nouveau signal seulement : un « a fini » déjà affiché au départ ne compte pas. Mais un signal arrivé juste avant le
+      // départ alors que l'agent paraissait encore occupé (le hook de fin précède la fin de l'activité à l'écran) compte.
+      else if (a.running && NEEDS.has(a.state) && a.attention) {
+        const old = b && b.attention && b.attention.at === a.attention.at && NEEDS.has(b.state);
+        if (!old && (a.attention.at > start - 1000 || (b && b.state === 'busy'))) events.push(line(a, r.now));
+      }
+    }
+    if (events.length) {
+      console.log(events.join('\n'));
+      console.log(`\n→ deck read N pour le détail. Toujours en cours : ${r.agents.filter((a) => a.running && a.state === 'busy').map((a) => a.n).join(', ') || 'aucun'}`);
+      return;
+    }
+    if (Date.now() - start > timeout) return console.log(`Rien de nouveau après ${Math.round(timeout / 60000)} min. Toujours en cours : ${r.agents.filter((a) => a.running && a.state === 'busy').map((a) => a.n).join(', ') || 'aucun'}`);
+  }
+}
+
+(async () => {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (!cmd || cmd === 'help' || cmd === '-h' || cmd === '--help') return console.log(HELP);
+  const { pos, opt } = parse(rest);
+  if (!TOKEN) throw new Error('token introuvable (data/token)');
+  const id = await projectId(opt);
+  const run = { ls: cmdLs, status: cmdLs, read: cmdRead, send: cmdSend, key: cmdKey, start: cmdStart, stop: cmdStop, wait: cmdWait }[cmd];
+  if (!run) throw new Error(`commande inconnue : ${cmd}\n\n${HELP}`);
+  await run(id, pos, opt);
+})().catch((e) => { console.error('deck : ' + e.message); process.exit(1); });

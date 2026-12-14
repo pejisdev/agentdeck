@@ -49,10 +49,29 @@ const S = {
   focusPane: null,
   files: new Map(),         // id -> FileState
   accounts: [],             // comptes Claude (de /api/accounts)
+  codexAccounts: undefined, // comptes Codex (de /api/accounts) ; undefined = serveur sans Codex
 };
-const accountLabel = (key) => { const a = (S.accounts.length ? S.accounts : (S.cfg && S.cfg.accounts) || []).find((x) => x.key === key); return a ? a.label : key; };
+// Comptes Codex connus : ceux de /api/accounts (avec état), sinon la liste de /api/config
+const codexAccountList = () => (S.codexAccounts && S.codexAccounts.length ? S.codexAccounts : (S.cfg && S.cfg.codexAccounts) || []);
+// kind = 'codex' : la clé est celle d'un compte Codex (s.account d'un agent Codex), sinon d'un compte Claude
+const accountLabel = (key, kind) => { const a = (kind === 'codex' ? codexAccountList() : S.accounts.length ? S.accounts : (S.cfg && S.cfg.accounts) || []).find((x) => x.key === key); return a ? a.label : key; };
 const multiAccount = () => ((S.cfg && S.cfg.accounts) || []).length > 1;
+const multiCodexAccount = () => ((S.cfg && S.cfg.codexAccounts) || []).length > 1;
+// Un agent (Claude ou Codex), par opposition à un simple shell. Sans champ `agent` (ancien serveur) : la commande tmux.
+const isAgent = (s) => !!s && (s.agent ? s.agent !== 'shell' : s.command === 'claude');
+// Badge Claude / Codex : seulement quand le serveur dit quel agent tourne (sinon l'en-tête reste comme avant)
+const KIND_LABEL = { claude: 'Claude', codex: 'Codex' };
+const agentKind = (s) => (s && KIND_LABEL[s.agent] ? s.agent : null);
+function setKindTag(el, kind) {
+  el.hidden = !kind;
+  if (!kind) return el;
+  el.className = 'kind-tag k-' + kind;
+  el.textContent = KIND_LABEL[kind];
+  el.title = kind === 'codex' ? 'Agent Codex (OpenAI)' : 'Agent Claude Code';
+  return el;
+}
 const BUSY_MS = 3500;
+const MAIN_SLOT = 99; // le Main : terminal orchestrateur en haut du projet (emplacement hors grille, cf. server.js)
 
 // ---------------------------------------------------------------- login
 function showLogin() { $('#login').hidden = false; $('#tokenInput').focus(); }
@@ -162,7 +181,8 @@ function clearProjFilter() { $('#projFilter').value = ''; $('#projFilterClear').
 $('#projFilterClear').addEventListener('click', clearProjFilter);
 $('#refreshProj').addEventListener('click', () => loadProjects(true).then(() => toast('Projets rescannés')));
 // ---------------------------------------------------------------- ajouter un projet : GitHub, URL git, dossier existant
-let repos = [], repoStatus = null;
+let repos = [], repoStatus = null, repoInvites = [], repoLoadErr = null, reposLoading = false;
+const repoAccepted = new Set(); // dépôts dont on vient d'accepter l'invitation : remontés en tête pour les cloner
 function openRepoModal() { $('#repoModal').hidden = false; $('#repoFilter').value = ''; refreshRepoStatus(); }
 function closeRepoModal() { $('#repoModal').hidden = true; }
 async function refreshRepoStatus() {
@@ -176,18 +196,43 @@ async function refreshRepoStatus() {
   $('#repoGhRefresh').hidden = $('#repoFilter').hidden = !repoStatus.loggedIn;
   $('#repoNewGh').hidden = !repoStatus.loggedIn; if (!repoStatus.loggedIn) $('#repoNewGh').value = '';
   $('#repoGh').classList.toggle('off', !repoStatus.loggedIn);
-  if (repoStatus.loggedIn) loadRepos(); else { repos = []; renderRepos(); }
+  if (repoStatus.loggedIn) { loadInvites(); loadRepos(); } else { repos = []; repoInvites = []; renderRepos(); }
 }
 async function loadRepos(refresh) {
   const ul = $('#repoList'); ul.textContent = ''; ul.append(h('li', { class: 'empty' }, 'Chargement des dépôts…'));
-  try { repos = await api('/api/repos' + (refresh ? '?refresh=1' : '')); } catch (e) { repos = []; ul.textContent = ''; ul.append(h('li', { class: 'empty' }, e.message)); return; }
+  repoLoadErr = null; reposLoading = true;
+  try { repos = await api('/api/repos' + (refresh ? '?refresh=1' : '')); } catch (e) { repos = []; repoLoadErr = e.message; }
+  reposLoading = false;
   renderRepos();
+}
+// Invitations GitHub en attente : affichées en tête de liste avec un bouton Accepter. Une erreur ici (serveur pas
+// encore redémarré, gh indisponible) ne doit jamais gêner la liste des dépôts : on n'affiche simplement rien.
+async function loadInvites() {
+  try { repoInvites = await api('/api/repos/invitations'); } catch { repoInvites = []; }
+  if (!reposLoading) renderRepos(); // sinon loadRepos fait le rendu en arrivant
+}
+async function acceptInvite(inv, btn) {
+  btn.disabled = true; btn.textContent = 'Acceptation…';
+  try { await api(`/api/repos/invitations/${inv.id}/accept`, { method: 'POST' }); }
+  catch (e) { btn.disabled = false; btn.textContent = 'Accepter'; return toast(e.message, true); }
+  repoAccepted.add(inv.name);
+  repoInvites = repoInvites.filter((i) => i.id !== inv.id);
+  toast(`Invitation acceptée : ${inv.name}`);
+  await loadRepos(true);
 }
 function renderRepos() {
   const ul = $('#repoList'); ul.textContent = '';
   const f = $('#repoFilter').value.trim().toLowerCase();
-  const items = repos.filter((r) => !f || r.name.toLowerCase().includes(f) || r.description.toLowerCase().includes(f));
-  if (!items.length && repoStatus && repoStatus.loggedIn) ul.append(h('li', { class: 'empty' }, repos.length ? 'Aucun dépôt ne correspond' : 'Aucun dépôt'));
+  const match = (r) => !f || r.name.toLowerCase().includes(f) || r.description.toLowerCase().includes(f);
+  for (const inv of repoInvites.filter(match)) {
+    ul.append(h('li', { class: 'invite' + (inv.expired ? ' expired' : ''), title: `Invitation de ${inv.inviter || '?'}${inv.permissions ? ' (' + inv.permissions + ')' : ''}` },
+      h('span', { class: 'rn' }, inv.name), inv.private ? h('span', { class: 'lock' }, '🔒') : null,
+      h('span', { class: 'rd' }, `invitation de ${inv.inviter || '?'}${inv.description ? ' · ' + inv.description : ''}`),
+      inv.expired ? h('span', { class: 'rt' }, 'expirée') : h('button', { class: 'ghost small', onclick: (e) => acceptInvite(inv, e.currentTarget) }, 'Accepter')));
+  }
+  if (repoLoadErr) { ul.append(h('li', { class: 'empty' }, repoLoadErr)); return; }
+  const items = repos.filter(match).sort((a, b) => repoAccepted.has(b.name) - repoAccepted.has(a.name));
+  if (!items.length && !ul.children.length && repoStatus && repoStatus.loggedIn) ul.append(h('li', { class: 'empty' }, repos.length || repoInvites.length ? 'Aucun dépôt ne correspond' : 'Aucun dépôt'));
   for (const r of items.slice(0, 200)) {
     ul.append(h('li', { class: r.cloned ? 'cloned' : '', title: r.cloned ? 'Déjà présent sur le serveur' : 'Cloner ' + r.url, onclick: (e) => { if (!r.cloned) cloneRepo(r.name, e.currentTarget); } },
       h('span', { class: 'rn' }, r.name), r.private ? h('span', { class: 'lock' }, '🔒') : null, h('span', { class: 'rd' }, r.description),
@@ -207,7 +252,7 @@ $('#addProj').addEventListener('click', openRepoModal);
 $('#repoClose').addEventListener('click', closeRepoModal);
 $('#repoModal').addEventListener('mousedown', (e) => { if (e.target.id === 'repoModal') closeRepoModal(); });
 $('#repoFilter').addEventListener('input', renderRepos);
-$('#repoGhRefresh').addEventListener('click', () => loadRepos(true));
+$('#repoGhRefresh').addEventListener('click', () => { loadInvites(); loadRepos(true); });
 $('#repoGhLogin').addEventListener('click', () => openLogin({ key: 'gh', label: 'github.com' }));
 $('#repoUrlForm').addEventListener('submit', (e) => { e.preventDefault(); const v = $('#repoUrl').value.trim(); if (v) { cloneRepo(v); $('#repoUrl').value = ''; } });
 $('#repoNewForm').addEventListener('submit', async (e) => {
@@ -247,28 +292,47 @@ function openLink(e, uri) {
   if (w) { try { w.opener = null; } catch {} w.location.href = uri; }
 }
 const LINK_HANDLER = { activate: openLink }; // liens OSC 8
+// Copier un texte : l'API presse-papiers n'existe qu'en contexte sécurisé (https ou localhost) ; sinon, repli execCommand
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) { try { await navigator.clipboard.writeText(text); return true; } catch {} }
+  const ta = h('textarea', { style: 'position:fixed;top:-1000px;left:0;opacity:0', readonly: '' });
+  ta.value = text; document.body.append(ta); ta.select(); ta.setSelectionRange(0, text.length);
+  let ok = false; try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
 
+// Contextes WebGL vivants sur la page, et leur plafond (le navigateur en retire au-delà d'une quinzaine)
+let glLive = 0;
+const GL_MAX = 10;
 class Pane {
   constructor(deck, slot) {
     this.deck = deck; this.slot = slot; this.term = null; this.ws = null; this.retry = 0; this.state = 'off';
+    this.main = slot === MAIN_SLOT;
     this.stateEl = h('span', { class: 'state' }, 'Libre');
     this.cmdEl = h('span', { class: 'cmd' });
+    this.kindEl = h('span', { class: 'kind-tag', hidden: '' });
     this.acctEl = h('span', { class: 'acct-tag', hidden: '' });
+    this.nameEl = h('span', { class: 'sname', title: 'Nom de cette session pour les autres Claude (change à chaque redémarrage)' });
+    this.taskEl = h('span', { class: 'task', onclick: (e) => { if (!this.isShown() || !this.isRunning()) return; e.stopPropagation(); this.editTask(); }, ondblclick: (e) => e.stopPropagation() });
     this.killBtn = h('button', { class: 'kill', title: 'Arrêter la session', onclick: () => this.stop() }, '■');
     this.maxBtn = h('button', { title: 'Agrandir (double-clic sur l\'en-tête)', onclick: () => this.toggleMax() }, '⤢');
     // Réduit (2 colonnes) : choisir explicitement la colonne où le faire monter
-    this.sideBtns = [0, 1].map((side) => h('button', { class: 'side', title: side ? 'Afficher dans la colonne de droite' : 'Afficher dans la colonne de gauche', onclick: (e) => { e.stopPropagation(); this.deck.reveal(this.slot, side); } }, side ? '◨' : '◧'));
+    this.sideBtns = this.main ? [] : [0, 1].map((side) => h('button', { class: 'side', title: side ? 'Afficher dans la colonne de droite' : 'Afficher dans la colonne de gauche', onclick: (e) => { e.stopPropagation(); this.deck.reveal(this.slot, side); } }, side ? '◨' : '◧'));
     this.body = h('div', { class: 'pane-body' });
-    this.el = h('div', { class: 'pane' },
-      h('div', { class: 'pane-head', ondblclick: () => this.toggleMax(), onclick: () => { if (!this.isShown()) this.deck.reveal(this.slot); } },
-        h('span', { class: 'num', title: 'Changer de numéro (ou glisse l\'en-tête sur un autre agent)', onclick: (e) => { e.stopPropagation(); this.slotMenu(); } }, String(slot + 1)), this.stateEl, this.cmdEl, this.acctEl, h('span', { class: 'spacer' }), ...this.sideBtns, this.killBtn, this.maxBtn),
+    // Main : réduire à son en-tête pour rendre la place à la grille
+    this.foldBtn = this.main ? h('button', { class: 'fold', title: 'Réduire / déplier le Main', onclick: (e) => { e.stopPropagation(); this.deck.toggleMain(); } }, '▁') : null;
+    this.el = h('div', { class: 'pane' + (this.main ? ' main' : '') },
+      h('div', { class: 'pane-head', ondblclick: () => (this.main && this.deck.mainCollapsed ? this.deck.toggleMain() : this.toggleMax()), onclick: () => { if (this.main) { if (this.deck.mainCollapsed) this.deck.toggleMain(); return; } if (!this.isShown()) this.deck.reveal(this.slot); } },
+        this.main ? h('span', { class: 'num main-tag', title: 'Main : l\'orchestrateur du projet. Parle-lui ici, il répartit le travail entre les agents en dessous et te rend compte.' }, 'Main')
+          : h('span', { class: 'num', title: 'Changer de numéro (ou glisse l\'en-tête sur un autre agent)', onclick: (e) => { e.stopPropagation(); this.slotMenu(); } }, String(slot + 1)), this.kindEl, this.nameEl, this.stateEl, this.taskEl, this.cmdEl, this.acctEl, h('span', { class: 'spacer' }), ...this.sideBtns, this.foldBtn, this.killBtn, this.maxBtn),
       this.body);
     this.head = this.el.firstChild;
     // « Toi, t'es l'agent X maintenant » : glisser l'en-tête d'un agent sur un autre emplacement
-    this.head.addEventListener('dragstart', (e) => { if (!this.isRunning()) return e.preventDefault(); e.dataTransfer.setData(SLOT_DND, String(this.slot)); e.dataTransfer.effectAllowed = 'move'; });
-    this.el.addEventListener('dragover', (e) => { if (hasSlot(e)) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; this.el.classList.add('drop-slot'); } });
+    this.head.addEventListener('dragstart', (e) => { if (this.main || !this.isRunning()) return e.preventDefault(); e.dataTransfer.setData(SLOT_DND, String(this.slot)); e.dataTransfer.effectAllowed = 'move'; });
+    this.el.addEventListener('dragover', (e) => { if (hasSlot(e) && !this.main) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; this.el.classList.add('drop-slot'); } });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('drop-slot'));
-    this.el.addEventListener('drop', (e) => { if (!hasSlot(e)) return; e.preventDefault(); this.el.classList.remove('drop-slot'); const from = Number(e.dataTransfer.getData(SLOT_DND)); if (from !== this.slot) this.deck.panes[from].moveTo(this.slot); });
+    this.el.addEventListener('drop', (e) => { if (!hasSlot(e) || this.main) return; e.preventDefault(); this.el.classList.remove('drop-slot'); const from = Number(e.dataTransfer.getData(SLOT_DND)); if (from !== this.slot) this.deck.panes[from].moveTo(this.slot); });
     // Glisser-déposer de fichiers sur le terminal : envoyé comme un collage. Posé ici, une seule fois : dans ensureTerm(),
     // relancé à chaque réveil du deck, les écouteurs s'empilaient et un dépôt envoyait le fichier N fois (2026-11-28).
     this.el.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); this.el.classList.add('drop'); } });
@@ -314,39 +378,114 @@ class Pane {
     S.focusPane = this; this.el.classList.add('focused'); this.focusAt = Date.now();
   }
   // En 2 colonnes, seuls deux agents sont affichés en grand ; les autres gardent leur en-tête mais pas de terminal
-  isShown() { return S.layout !== 'two' || this.deck.shown.includes(this.slot); }
+  isShown() { if (this.main) return !this.deck.mainCollapsed; return this.visible !== false && (S.layout !== 'two' || this.deck.shown.includes(this.slot)); }
+  // Panneau sorti de la zone visible de la grille (défilement au-delà de 4 agents, ou masqué par un agrandi) : son
+  // terminal dort comme ceux d'un projet caché. Douze terminaux WebGL vivants d'un coup, c'est trop pour le
+  // navigateur (contextes retirés → fenêtres blanches) et pour le serveur (douze attaches tmux à la fois).
+  setVisible(on) {
+    clearTimeout(this._vt);
+    if (on) { this.visible = true; this.update(); }
+    else this._vt = setTimeout(() => { this.visible = false; this.sleep(); }, 400);
+  }
+
+  // Consigne de l'en-tête : saisie en place ; vide = retour à la première demande de la conversation
+  editTask() {
+    if (this.taskEl.querySelector('input')) return;
+    const cur = this.task ? this.task.text : '';
+    let done = false;
+    const finish = async (save) => {
+      if (done) return; done = true;
+      const text = inp.value.trim();
+      this.head.draggable = this.isRunning();
+      this.taskEl.replaceChildren(); this.renderTask();
+      if (!save || text === cur) return;
+      if (text) { this.task = { text, manual: true }; this.renderTask(); } // affichage immédiat, confirmé par le serveur
+      try {
+        const r = await api(`${P(this.deck.id)}/slots/${this.slot}/task`, { method: 'POST', body: { text } });
+        const s = S.status[this.deck.id] && S.status[this.deck.id][this.slot];
+        if (s) s.task = r.task;
+        this.renderTask();
+      } catch (e) { toast(e.message); }
+    };
+    const inp = h('input', { value: cur, placeholder: 'Consigne de cet agent…', maxlength: 300, spellcheck: 'false',
+      onkeydown: (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); else if (e.key === 'Escape') finish(false); },
+      onblur: () => finish(true), onclick: (e) => e.stopPropagation() });
+    this.head.draggable = false; // sinon sélectionner le texte à la souris déplace l'en-tête
+    this.taskEl.replaceChildren(inp);
+    inp.focus(); inp.select();
+  }
+  renderTask() {
+    if (this.taskEl.querySelector('input')) return;
+    const t = this.task;
+    this.taskEl.textContent = t ? t.text : '';
+    this.taskEl.classList.toggle('manual', !!(t && t.manual));
+    this.taskEl.classList.toggle('empty', !t);
+    this.taskEl.title = t ? `${t.text}\n\n(${t.manual ? 'consigne saisie à la main' : 'résumé automatique, rafraîchi au fil des demandes'} — clic pour modifier)` : this.isRunning() ? 'Clic pour noter la consigne de cet agent' : '';
+  }
 
   showPlaceholder() {
     this.body.textContent = '';
     this.killBtn.hidden = true;
+    if (this.main) {
+      this.resumable = !!(S.resumable[this.deck.id] && S.resumable[this.deck.id][this.slot]);
+      const btns = [h('button', { onclick: () => this.start('orchestrator') }, 'Démarrer le Main')];
+      if (this.resumable) btns.unshift(h('button', { onclick: () => this.start('continue') }, 'Reprendre le Main'));
+      this.body.append(h('div', { class: 'placeholder' },
+        h('div', {}, 'Main — l\'orchestrateur du projet'),
+        h('div', { class: 'hint' }, 'Parle-lui ici : il répond, lance ou relance les agents en dessous, suit leur travail et te rend compte. Plus besoin de passer d\'un terminal à l\'autre.'),
+        h('div', { class: 'btns' }, btns)));
+      return;
+    }
     // Si l'emplacement a une conversation précédente, « Reprendre » la rouvre et passe en premier
     this.resumable = !!(S.resumable[this.deck.id] && S.resumable[this.deck.id][this.slot]);
     const cmds = this.resumable ? [...S.cfg.commands].sort((a, b) => (b.key === 'continue') - (a.key === 'continue')) : S.cfg.commands;
-    const btns = cmds.map((c) => h('button', { onclick: () => this.start(c.key) }, this.resumable && c.key === 'continue' ? 'Reprendre la conversation' : c.label));
-    this.accPick = null;
-    let pick = null;
+    // Claude et Codex se distinguent par une pastille de couleur ; Codex grisé s'il n'est pas installé sur le serveur
+    // (ancien serveur sans Codex : boutons inchangés)
+    const hasCodex = S.cfg.commands.some((c) => c.key === 'codex');
+    const cxMissing = !!(S.cfg.codex && !S.cfg.codex.installed);
+    const btns = cmds.map((c) => {
+      const kind = hasCodex && (c.key === 'claude' || c.key === 'codex') ? c.key : null;
+      const off = c.key === 'codex' && cxMissing;
+      return h('button', { class: kind ? 'k-' + kind : '', disabled: off ? '' : null, title: off ? 'Codex n\'est pas installé sur le serveur (npm i -g @openai/codex)' : null, onclick: () => this.start(c.key) },
+        this.resumable && c.key === 'continue' ? 'Reprendre la conversation' : c.label);
+    });
+    this.accPick = null; this.cxPick = null;
+    let pick = null, cxPick = null;
+    const proj = S.projects.find((x) => x.id === this.deck.id);
     if (multiAccount()) {
-      const proj = S.projects.find((x) => x.id === this.deck.id);
       this.accPick = h('select', { class: 'acc-select' }, S.cfg.accounts.map((a) => h('option', { value: a.key }, a.label)));
       this.accPick.value = (proj && proj.account) || 'default';
       pick = h('label', { class: 'acc-pick' }, 'Compte', this.accPick);
     }
-    this.body.append(h('div', { class: 'placeholder' }, h('div', {}, `Agent ${this.slot + 1} — libre`), h('div', { class: 'btns' }, btns), pick));
+    if (multiCodexAccount() && hasCodex && !cxMissing) {
+      this.cxPick = h('select', { class: 'acc-select' }, S.cfg.codexAccounts.map((a) => h('option', { value: a.key }, a.label)));
+      this.cxPick.value = (proj && proj.codexAccount) || 'default';
+      if (!this.cxPick.value) this.cxPick.selectedIndex = 0;
+      cxPick = h('label', { class: 'acc-pick' }, 'Compte Codex', this.cxPick);
+    }
+    this.body.append(h('div', { class: 'placeholder' }, h('div', {}, `Agent ${this.slot + 1} — libre`), h('div', { class: 'btns' }, btns),
+      pick && cxPick ? h('div', { class: 'acc-picks' }, pick, cxPick) : pick || cxPick));
   }
 
   async start(cmd) {
     try {
       const r = this.body.getBoundingClientRect();
       const account = this.accPick ? this.accPick.value : undefined;
-      const res = await api(`${P(this.deck.id)}/slots/${this.slot}/start`, { method: 'POST', body: { cmd, account, cols: Math.floor((r.width - 6) / 7.8), rows: Math.floor((r.height - 4) / 17) } });
-      if (res.switched) toast(`Compte prévu saturé : agent lancé sur « ${accountLabel(res.account)} »`);
+      // Compte Codex : utile pour « codex », et pour « Reprendre » quand la conversation précédente était une Codex
+      const codexAccount = this.cxPick && (cmd === 'codex' || cmd === 'continue') ? this.cxPick.value : undefined;
+      const res = await api(`${P(this.deck.id)}/slots/${this.slot}/start`, { method: 'POST', body: { cmd, account, codexAccount, cols: Math.floor((r.width - 6) / 7.8), rows: Math.floor((r.height - 4) / 17) } });
       this.connect();
       pollStatus();
+      // Codex sans compte connecté : il affiche son propre écran de connexion, on indique juste où connecter un compte
+      if (cmd === 'codex' && Array.isArray(S.codexAccounts)) {
+        const target = codexAccount && S.codexAccounts.find((a) => a.key === codexAccount);
+        if (target ? !target.loggedIn : !S.codexAccounts.some((a) => a.loggedIn)) toast('Codex n\'est pas connecté : connecte un compte dans le panneau Comptes');
+      }
     } catch (e) { toast(e.message, true); }
   }
 
   async stop() {
-    if (!confirm(`Arrêter l'agent ${this.slot + 1} ? La session tmux sera tuée.`)) return;
+    if (!confirm(this.main ? 'Arrêter le Main ? Les agents continuent.' : `Arrêter l'agent ${this.slot + 1} ? La session tmux sera tuée.`)) return;
     await api(`${P(this.deck.id)}/slots/${this.slot}/stop`, { method: 'POST' });
     this.teardown(); pollStatus();
   }
@@ -368,6 +507,12 @@ class Pane {
   }
 
   toggleMax() {
+    if (this.main) {
+      const on = this.deck.root.classList.toggle('main-max');
+      this.deck.panes.forEach((p) => (on ? p.sleep() : p.update()));
+      this.scheduleFit(); if (on && this.term) this.term.focus();
+      return;
+    }
     const on = !this.el.classList.contains('max');
     this.deck.panes.forEach((p) => p.el.classList.remove('max'));
     this.el.classList.toggle('max', on);
@@ -391,15 +536,13 @@ class Pane {
     term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
     try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch {}
     term.open(holder);
-    // Rendu WebGL : bien plus léger que le rendu DOM pour les redessins permanents de Claude Code. Repli silencieux sinon.
-    try { const gl = new WebglAddon.WebglAddon(); gl.onContextLoss(() => gl.dispose()); term.loadAddon(gl); } catch {}
     term.onData((d) => this.send({ t: 'i', d }));
     term.onResize(({ cols, rows }) => this.send({ t: 'r', c: cols, r: rows }));
     term.attachCustomKeyEventHandler((e) => {
       // Laisse passer nos raccourcis globaux
       if (e.type === 'keydown' && (e.ctrlKey || e.metaKey) && ['p', 'b'].includes(e.key.toLowerCase()) && !e.shiftKey) return false;
       if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.code === 'Space') return false;
-      if (e.type === 'keydown' && e.altKey && /^[1-9]$/.test(e.key)) return false;
+      if (e.type === 'keydown' && e.altKey && /^[0-9]$/.test(e.key)) return false;
       // Shift+Entrée : nouvelle ligne dans Claude Code. xterm.js enverrait un simple CR (indistinguable d'Entrée).
       // On envoie la touche encodée « CSI 13;2u » (protocole kitty, Shift+Entrée sans ambiguïté), que tmux
       // (extended-keys on) transmet à Claude. ESC+CR, l'ancien choix, pouvait être lu comme Échap puis Entrée.
@@ -409,7 +552,7 @@ class Pane {
       // ce qui déclenche l'événement paste (texte → xterm, fichier → pasteFiles)
       if (e.type === 'keydown' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v') return false;
       // Ctrl+Shift+C : copier (Ctrl+Shift+V colle déjà nativement)
-      if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') { navigator.clipboard.writeText(term.getSelection()); return false; }
+      if (e.type === 'keydown' && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'c') { copyText(term.getSelection()); return false; }
       return true;
     });
     // Collage de fichier (image, PDF, n'importe quoi) : Claude Code ne voit pas le presse-papiers du navigateur, on
@@ -422,11 +565,36 @@ class Pane {
     }, true);
     term.textarea && term.textarea.addEventListener('focus', () => this.setFocus());
     this.term = term;
+    this.attachGl(term);
     document.fonts && document.fonts.ready.then(() => this.scheduleFit());
   }
 
+  // Rendu WebGL : bien plus léger que le rendu DOM pour les redessins permanents de Claude Code. Le navigateur
+  // n'accorde qu'une quinzaine de contextes par page et retire les plus anciens au-delà (terminal blanc, icône
+  // d'image cassée) : on en plafonne le nombre, et après une perte de contexte on repasse en rendu DOM puis on
+  // réessaie un peu plus tard. Repli silencieux si WebGL est indisponible.
+  attachGl(term, tries = 0) {
+    if (this.term !== term || this.gl) return;
+    if (glLive >= GL_MAX) { if (tries < 6) setTimeout(() => this.attachGl(term, tries + 1), 1500); return; } // plafond atteint : d'autres vont s'endormir
+    try {
+      const gl = new WebglAddon.WebglAddon();
+      gl.onContextLoss(() => { this.dropGl(); if (tries < 3) setTimeout(() => this.attachGl(term, tries + 1), 5000 * (tries + 1)); });
+      term.loadAddon(gl);
+      this.gl = gl; glLive++;
+    } catch {}
+  }
+  dropGl() {
+    if (!this.gl) return;
+    const canvases = [...this.body.querySelectorAll('canvas')]; // le calque WebGL, et des calques 2D (liens) qu'on ignore
+    try { this.gl.dispose(); } catch {}
+    this.gl = null; glLive--;
+    // Le navigateur compte un contexte jusqu'au ramasse-miettes : on le libère tout de suite, sinon à force de changer
+    // de projet ou de défiler on dépasse la quinzaine autorisée et il retire un contexte encore affiché (terminal blanc)
+    for (const c of canvases) { try { const gl = c.getContext('webgl2'); const ext = gl && gl.getExtension('WEBGL_lose_context'); if (ext) ext.loseContext(); } catch {} }
+  }
+
   connect() {
-    if (this.ws || this.deck.el.hidden || !this.isShown()) return; // terminal invisible : on ne décode pas pour rien
+    if (this.ws || this.deck.root.hidden || !this.isShown() || (!this.main && this.deck.root.classList.contains('main-max'))) return; // terminal invisible : on ne décode pas pour rien
     this.ensureTerm();
     this.doFit();
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -452,7 +620,7 @@ class Pane {
   // Deck caché : on coupe le flux et on libère le terminal. tmux garde tout, l'affichage est redessiné au retour.
   sleep() {
     if (this.ws) { const ws = this.ws; this.ws = null; ws.close(); }
-    if (this.term) { this.term.dispose(); this.term = null; this.body.textContent = ''; }
+    if (this.term) { this.dropGl(); this.term.dispose(); this.term = null; this.body.textContent = ''; }
   }
 
   send(msg) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(msg)); }
@@ -470,11 +638,19 @@ class Pane {
     this.el.classList.add('st-' + st);
     this.stateEl.textContent = { busy: 'Travaille…', idle: 'En attente', attn: 'A terminé — à toi', perm: 'Attend ton autorisation', ask: 'Te pose une question', off: 'Libre' }[st];
     const s = running && S.status[this.deck.id][this.slot];
+    this.nameEl.textContent = (s && s.name) || '';
+    // Badge Claude / Codex : remplace le nom brut de la commande (pour Codex, « node » ou « codex », jamais affiché)
+    const kind = agentKind(s);
+    setKindTag(this.kindEl, kind);
     this.cmdEl.textContent = s && s.command && s.command !== 'bash' ? s.command : running ? 'shell' : '';
+    this.task = (s && s.task) || null;
+    this.renderTask();
+    this.cmdEl.hidden = !!kind || !!(this.task && isAgent(s)); // « claude » est redondant à côté de la consigne
     const acct = s && s.account;
-    this.acctEl.hidden = !(acct && (multiAccount() || acct !== 'default'));
-    if (!this.acctEl.hidden) { this.acctEl.textContent = accountLabel(acct); this.acctEl.title = 'Compte Claude : ' + accountLabel(acct); }
-    this.head.draggable = running;
+    const cx = kind === 'codex';
+    this.acctEl.hidden = !(acct && ((cx ? multiCodexAccount() : multiAccount()) || acct !== 'default'));
+    if (!this.acctEl.hidden) { const l = accountLabel(acct, kind); this.acctEl.textContent = l; this.acctEl.title = (cx ? 'Compte Codex : ' : 'Compte Claude : ') + l; }
+    this.head.draggable = running && !this.main;
     if (running && !this.ws) this.connect();
     if (!running && this.term && !this.ws) this.teardown();
     else if (!running && !this.term && this.resumable !== !!(S.resumable[this.deck.id] && S.resumable[this.deck.id][this.slot])) this.showPlaceholder();
@@ -486,15 +662,39 @@ class Deck {
     this.id = id;
     this.el = h('div', { class: 'deck', 'data-layout': S.layout });
     this.panes = [];
+    // Main en haut, séparateur réglable, puis la grille d'agents
+    this.mainCollapsed = !!store.get('mainFold:' + id, false);
+    this.mainPane = new Pane(this, MAIN_SLOT);
+    this.gutter = h('div', { class: 'main-gutter', title: 'Glisser pour régler la hauteur du Main' });
+    this.root = h('div', { class: 'deck-root' + (this.mainCollapsed ? ' main-folded' : '') }, this.mainPane.el, this.gutter, this.el);
+    this.root.style.setProperty('--main-h', store.get('mainH', 38) + '%');
+    this.gutter.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const r = this.root.getBoundingClientRect();
+      const move = (ev) => { const pct = Math.max(15, Math.min(80, ((ev.clientY - r.top) / r.height) * 100)); this.root.style.setProperty('--main-h', pct.toFixed(1) + '%'); };
+      const up = () => { document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); store.set('mainH', parseFloat(this.root.style.getPropertyValue('--main-h'))); this.allPanes().forEach((p) => p.scheduleFit()); };
+      document.addEventListener('mousemove', move); document.addEventListener('mouseup', up);
+    });
+    // Quels panneaux sont dans la zone visible de la grille (marge : on prépare ceux juste au bord)
+    this.io = new IntersectionObserver((es) => es.forEach((e) => e.target._pane.setVisible(e.isIntersecting)), { root: this.el, rootMargin: '120px 0px' });
     this.shown = store.get('shown:' + id, [0, 1]);
     this.setSlots(slotsOf(id), true);
-    $('#decks').append(this.el);
+    $('#decks').append(this.root);
     this.applyLayout();
+  }
+  allPanes() { return [this.mainPane, ...this.panes]; }
+  toggleMain() {
+    this.mainCollapsed = !this.mainCollapsed;
+    store.set('mainFold:' + this.id, this.mainCollapsed);
+    this.root.classList.toggle('main-folded', this.mainCollapsed);
+    if (this.mainCollapsed) { this.root.classList.remove('main-max'); this.mainPane.sleep(); }
+    this.allPanes().forEach((p) => { p.update(); p.scheduleFit(); });
+    if (!this.mainCollapsed) { this.mainPane.setFocus(); setTimeout(() => this.mainPane.term && this.mainPane.term.focus(), 100); }
   }
   // Ajoute ou retire des emplacements en fin de grille (au-delà de 4, la grille défile)
   setSlots(n, silent) {
-    while (this.panes.length < n) { const p = new Pane(this, this.panes.length); this.panes.push(p); this.el.append(p.el); }
-    while (this.panes.length > n) { const p = this.panes.pop(); p.teardown && p.teardown(); p.el.remove(); }
+    while (this.panes.length < n) { const p = new Pane(this, this.panes.length); this.panes.push(p); this.el.append(p.el); p.el._pane = p; this.io.observe(p.el); }
+    while (this.panes.length > n) { const p = this.panes.pop(); this.io.unobserve(p.el); p.teardown && p.teardown(); p.el.remove(); }
     this.shown = this.shown.map((x) => (x < n ? x : 0));
     if (this.shown[0] === this.shown[1]) this.shown = [0, Math.min(1, n - 1)];
     if (!silent) this.applyLayout();
@@ -510,7 +710,7 @@ class Deck {
         else { p.el.style.gridColumn = String((k % 2) + 1); p.el.style.gridRow = String(2 + Math.floor(k / 2)); k++; }
       } else { p.el.style.gridColumn = ''; p.el.style.gridRow = ''; }
     });
-    if (!this.el.hidden) this.panes.forEach((p) => { p.update(); p.scheduleFit(); });
+    if (!this.root.hidden) this.allPanes().forEach((p) => { p.update(); p.scheduleFit(); });
   }
   // Fait monter un agent réduit : dans la colonne demandée (side 0 = gauche, 1 = droite), sinon à la place de celui
   // des deux affichés dans lequel tu n'as pas travaillé en dernier (à égalité, la colonne de droite)
@@ -526,9 +726,9 @@ class Deck {
     const p = this.panes[slot]; p.setFocus(); if (p.term) p.term.focus();
   }
   show(on) {
-    this.el.hidden = !on;
-    if (on) this.panes.forEach((p) => { p.update(); p.scheduleFit(); });
-    else this.panes.forEach((p) => p.sleep());
+    this.root.hidden = !on;
+    if (on) this.allPanes().forEach((p) => { p.update(); p.scheduleFit(); });
+    else this.allPanes().forEach((p) => p.sleep());
   }
 }
 
@@ -537,7 +737,7 @@ function renderSlotsCtl() {
   const n = S.current ? slotsOf(S.current) : 0;
   $('#slotsCtl').hidden = !S.current;
   $('#slotsCount').textContent = n;
-  $('#slotsMinus').disabled = n <= 1; $('#slotsPlus').disabled = n >= ((S.cfg && S.cfg.maxSlots) || 12);
+  $('#slotsMinus').disabled = n <= 1; $('#slotsPlus').disabled = n >= ((S.cfg && S.cfg.maxSlots) || 24);
 }
 async function changeSlots(delta) {
   const id = S.current; if (!id) return;
@@ -567,7 +767,7 @@ async function pollStatus() {
     S.now = r.now; S.status = r.sessions; S.resumable = r.resumable || {};
     // Agents qui passent en « à toi » (hook Stop / permission) hors du projet affiché : point bleu + notification
     for (const p of S.projects) {
-      for (let i = 0; i < slotsOf(p.id); i++) {
+      for (const i of [...Array(slotsOf(p.id)).keys(), MAIN_SLOT]) {
         const k = p.id + ':' + i, st = slotState(p.id, i), s = S.status[p.id] && S.status[p.id][i];
         const stamp = needsYou(st) && s.attention ? s.attention.kind + s.attention.at : null;
         if (stamp && S.prevBusy[k] !== stamp && (p.id !== S.current || document.hidden || (s.attention && s.attention.voice))) notifyDone(p, i, st);
@@ -576,7 +776,7 @@ async function pollStatus() {
     }
     renderProjects();
     const d = S.decks.get(S.current);
-    if (d) d.panes.forEach((p) => p.update());
+    if (d) d.allPanes().forEach((p) => p.update());
   } catch {}
 }
 
@@ -588,7 +788,7 @@ function notifyDone(p, slot, st) {
   if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
     const q = st === 'ask' && s.attention.message ? s.attention.message.replace(/\s+/g, ' ').trim().slice(0, 160) : '';
     // renotify : sans ça, une notification qui remplace la précédente du même agent (même tag) arrive en silence sur Mac
-    const n = new Notification(`${p.name} · agent ${slot + 1}`, { body: st === 'perm' ? 'Demande ton autorisation' : st === 'ask' ? `Te pose une question${q ? ' : ' + q : ''}` : 'A terminé, en attente de toi', tag: p.id + slot, renotify: true, requireInteraction: st === 'ask' });
+    const n = new Notification(`${p.name} · ${slot === MAIN_SLOT ? 'Main' : 'agent ' + (slot + 1)}`, { body: st === 'perm' ? 'Demande ton autorisation' : st === 'ask' ? `Te pose une question${q ? ' : ' + q : ''}` : 'A terminé, en attente de toi', tag: p.id + slot, renotify: true, requireInteraction: st === 'ask' });
     n.onclick = () => { window.focus(); selectProject(p.id); n.close(); };
   }
 }
@@ -637,29 +837,42 @@ function usageBars(u) {
 }
 
 // Un bloc par compte : connecté ou non, plan, usage, nombre de projets/agents qui s'en servent
-function renderAccounts() {
-  const list = $('#accountList');
+// kind = 'codex' : comptes Codex (routes /api/codex-accounts, usage relevé au dernier tour Codex)
+function renderAcctList(list, accounts, kind) {
+  const cx = kind === 'codex';
   list.textContent = '';
-  for (const a of S.accounts) {
+  for (const a of accounts) {
     const u = a.usage || {};
+    const cnt = a.projects != null ? `${a.projects}p · ${a.agents}a` : a.agents != null ? `${a.agents}a` : '';
     const el = h('div', { class: 'acct ' + (a.loggedIn ? 'on' : 'off') },
       h('div', { class: 'acct-head' },
         h('i', { class: 'acc-dot', title: a.loggedIn ? 'Connecté' : 'Non connecté' }),
         h('b', { title: a.label }, a.label),
         h('span', { class: 'plan' }, planName(a)),
         h('span', { class: 'spacer' }),
-        h('span', { class: 'cnt', title: `${a.projects} projet(s) · ${a.agents} agent(s) en cours` }, `${a.projects}p · ${a.agents}a`),
+        h('span', { class: 'cnt', title: a.projects != null ? `${a.projects} projet(s) · ${a.agents} agent(s) en cours` : `${a.agents ?? 0} agent(s) en cours` }, cnt),
         a.loggedIn ? h('button', { class: 'x', title: 'Actualiser l\'usage', onclick: () => pollUsage(true) }, '↻') : null,
-        a.loggedIn ? h('button', { class: 'x', title: 'Changer de compte : déconnecte ce compte sur le VPS puis relance la connexion', onclick: () => switchAccount(a) }, '⇄') : null,
-        a.isDefault ? null : h('button', { class: 'x', title: 'Retirer ce compte', onclick: () => removeAccount(a) }, '×')),
+        a.loggedIn ? h('button', { class: 'x', title: 'Changer de compte : déconnecte ce compte sur le VPS puis relance la connexion', onclick: () => switchAccount(a, kind) }, '⇄') : null,
+        a.isDefault ? null : h('button', { class: 'x', title: 'Retirer ce compte', onclick: () => removeAccount(a, kind) }, '×')),
       a.email ? h('small', { class: 'email', title: a.org || '' }, a.email) : null);
-    if (!a.loggedIn) el.append(h('button', { class: 'connect', onclick: () => openLogin(a) }, a.loginOpen ? 'Connexion en cours…' : 'Se connecter'));
-    else if (a.loginOpen) el.append(h('button', { class: 'connect', title: 'Une fenêtre de connexion attend encore un code', onclick: () => openLogin(a) }, 'Connexion en cours…'));
+    if (!a.loggedIn) el.append(h('button', { class: 'connect', onclick: () => openLogin(a, kind) }, a.loginOpen ? 'Connexion en cours…' : 'Se connecter'));
+    else if (a.loginOpen) el.append(h('button', { class: 'connect', title: cx ? 'Une fenêtre de connexion attend encore la validation du code' : 'Une fenêtre de connexion attend encore un code', onclick: () => openLogin(a, kind) }, 'Connexion en cours…'));
     else {
       el.append(usageBars(u));
+      // Codex : l'usage vient du dernier tour Codex, il peut dater ; rien d'inventé si aucun relevé
+      if (cx && u.at && (u.limits || []).length) el.append(h('div', { class: 'note', title: 'Limites relevées lors du dernier tour Codex' + (u.source ? ` (${u.source})` : '') + ` : ${new Date(u.at).toLocaleString('fr-FR')}` }, 'relevé ' + shortAgo(u.at)));
       if (u.error) el.append(h('div', { class: 'note' }, '⚠ ' + u.error + (u.stale ? ' (dernière valeur connue)' : '')));
     }
     list.append(el);
+  }
+}
+function renderAccounts() {
+  renderAcctList($('#accountList'), S.accounts);
+  // Comptes Codex : section cachée tant que le serveur n'en parle pas (ancien serveur)
+  const cxSec = $('#usageCodex');
+  if (cxSec) {
+    cxSec.hidden = !Array.isArray(S.codexAccounts);
+    if (!cxSec.hidden) renderAcctList($('#codexAccountList'), S.codexAccounts, 'codex');
   }
   // Sélecteur de compte du projet courant
   const sel = $('#projAccount');
@@ -672,23 +885,6 @@ function renderAccounts() {
   }
 }
 
-function renderSwitch() {
-  const box = $('#switchBox');
-  box.hidden = !multiAccount();
-  const sw = (S.cfg && S.cfg.accountSwitch) || { enabled: false, threshold: 80 };
-  $('#switchOn').checked = !!sw.enabled;
-  if (document.activeElement !== $('#switchThr')) $('#switchThr').value = sw.threshold;
-}
-async function saveSwitch() {
-  try {
-    S.cfg.accountSwitch = await api('/api/account-switch', { method: 'POST', body: { enabled: $('#switchOn').checked, threshold: Number($('#switchThr').value) } });
-    renderSwitch();
-    toast(S.cfg.accountSwitch.enabled ? `Bascule auto au-delà de ${S.cfg.accountSwitch.threshold} %` : 'Bascule auto désactivée');
-  } catch (e) { toast(e.message, true); }
-}
-$('#switchOn').addEventListener('change', saveSwitch);
-$('#switchThr').addEventListener('change', saveSwitch);
-
 let usageTimer;
 async function pollUsage(refresh) {
   clearTimeout(usageTimer);
@@ -697,7 +893,9 @@ async function pollUsage(refresh) {
   try { r = await api('/api/accounts' + (refresh === true ? '?refresh=1' : '')); } catch { return; }
   S.now = r.now; S.accounts = r.accounts;
   if (S.cfg) S.cfg.accounts = r.accounts.map(({ key, label }) => ({ key, label }));
-  renderAccounts(); renderSwitch();
+  S.codexAccounts = Array.isArray(r.codexAccounts) ? r.codexAccounts : undefined;
+  if (S.cfg && S.codexAccounts) S.cfg.codexAccounts = S.codexAccounts.map(({ key, label }) => ({ key, label }));
+  renderAccounts();
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollUsage(); });
 
@@ -719,13 +917,21 @@ $('#addAccount').addEventListener('click', async () => {
   catch (e) { toast(e.message, true); }
 });
 
-async function switchAccount(a) {
-  if (!confirm(`Changer de compte pour « ${a.label} » ?\nLe compte actuel (${a.email || 'connecté'}) sera déconnecté sur le VPS, puis une fenêtre de connexion s'ouvrira. Les agents déjà lancés continuent.`)) return;
-  openLogin(a);
+$('#addCodexAccount') && $('#addCodexAccount').addEventListener('click', async () => {
+  const label = prompt('Nom du compte Codex (ex : Perso, Boulot, Pro 2)');
+  if (!label) return;
+  try { const a = await api('/api/codex-accounts', { method: 'POST', body: { label } }); await pollUsage(); openLogin(a, 'codex'); }
+  catch (e) { toast(e.message, true); }
+});
+
+async function switchAccount(a, kind) {
+  if (!confirm(`Changer de compte ${kind === 'codex' ? 'Codex ' : ''}pour « ${a.label} » ?\nLe compte actuel (${a.email || 'connecté'}) sera déconnecté sur le VPS, puis une fenêtre de connexion s'ouvrira. Les agents déjà lancés continuent.`)) return;
+  openLogin(a, kind);
 }
-async function removeAccount(a) {
-  if (!confirm(`Retirer le compte « ${a.label} » ?\nSes identifiants seront supprimés du VPS ; les projets qui l'utilisaient repassent sur le compte principal.`)) return;
-  try { await api(`/api/accounts/${a.key}`, { method: 'DELETE' }); await loadProjects(); await pollUsage(); }
+async function removeAccount(a, kind) {
+  const cx = kind === 'codex';
+  if (!confirm(`Retirer le compte ${cx ? 'Codex ' : ''}« ${a.label} » ?\nSes identifiants seront supprimés du VPS ; les projets qui l'utilisaient repassent sur le compte principal.`)) return;
+  try { await api(cx ? `/api/codex-accounts/${encodeURIComponent(a.key)}` : `/api/accounts/${a.key}`, { method: 'DELETE' }); await loadProjects(); await pollUsage(); }
   catch (e) { toast(e.message, true); }
 }
 
@@ -733,29 +939,35 @@ async function removeAccount(a) {
 let loginTerm = null, loginWs = null;
 function closeLogin() {
   $('#loginModal').hidden = true;
+  clearInterval(loginInfoTimer);
   if (loginWs) { const w = loginWs; loginWs = null; w.close(); }
   if (loginTerm) { loginTerm.dispose(); loginTerm = null; }
   pollUsage();
   if (!$('#repoModal').hidden) refreshRepoStatus();
 }
-async function openLogin(a) {
+// kind = 'codex' : `codex login --device-auth` côté serveur, rien à recoller ici (le formulaire de code est masqué)
+async function openLogin(a, kind) {
   const gh = a.key === 'gh';
-  loginKey = a.key;
+  const cx = !gh && kind === 'codex';
+  loginKey = a.key; loginCodex = cx;
   $('#loginAccountName').textContent = a.label;
   $('#loginCode').value = '';
-  $('#loginModal .title').textContent = gh ? 'Connexion GitHub' : 'Connexion Claude';
+  $('#loginCodeForm').hidden = cx;
+  $('#loginModal .title').textContent = gh ? 'Connexion GitHub' : cx ? 'Connexion Codex' : 'Connexion Claude';
   $('#loginModal p').textContent = gh ? 'Note le code affiché, ouvre le lien github.com/login/device dans ton navigateur et saisis-le. Appuie sur Entrée ici quand c\'est demandé.'
+    : cx ? 'Codex utilise la connexion par code (device auth) : ouvre le lien affiché ci-dessous, connecte-toi avec ton compte ChatGPT et saisis sur cette page le code à usage unique affiché ici. Rien à coller ici : la fenêtre se ferme toute seule une fois connecté.'
     : 'Ouvre le lien affiché dans ton navigateur, connecte-toi avec le compte voulu, puis colle le code ici.';
   $('#loginModal').hidden = false;
+  watchLoginInfo((cx ? 'cx:' : '') + a.key);
   const holder = $('#loginTerm'); holder.textContent = '';
   const term = new Terminal({ fontFamily: "'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace", fontSize: 13, lineHeight: 1.15, theme: TERM_THEME, linkHandler: LINK_HANDLER, cursorBlink: true, scrollback: 500 });
   const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
   try { term.loadAddon(new ClipboardAddon.ClipboardAddon()); } catch {}
   term.open(holder); fit.fit(); loginTerm = term;
-  try { await api(gh ? '/api/repos/login' : `/api/accounts/${a.key}/login`, { method: 'POST', body: { cols: term.cols, rows: term.rows } }); }
+  try { await api(gh ? '/api/repos/login' : cx ? `/api/codex-accounts/${encodeURIComponent(a.key)}/login` : `/api/accounts/${a.key}/login`, { method: 'POST', body: { cols: term.cols, rows: term.rows } }); }
   catch (e) { toast(e.message, true); return closeLogin(); }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws/term?${q({ login: a.key, cols: term.cols, rows: term.rows })}`);
+  const ws = new WebSocket(`${proto}://${location.host}/ws/term?${q({ login: (cx ? 'cx:' : '') + a.key, cols: term.cols, rows: term.rows })}`);
   loginWs = ws;
   ws.onopen = () => ws.send(JSON.stringify({ t: 'r', c: term.cols, r: term.rows }));
   ws.onmessage = (e) => term.write(e.data);
@@ -768,9 +980,31 @@ async function openLogin(a) {
   term.focus();
 }
 $('#loginClose').addEventListener('click', closeLogin);
-let loginKey = null;
+// Lien et code de la connexion en cours, relus chaque seconde sur l'écran de la session (route /api/login-info),
+// affichés au-dessus du terminal avec un bouton Copier : copier dans le terminal xterm ne marche pas partout.
+let loginInfoTimer = null;
+function watchLoginInfo(login) {
+  clearInterval(loginInfoTimer);
+  const box = $('#loginInfo'); box.hidden = true; box.textContent = '';
+  let shown = '';
+  const row = (k, v, link) => h('div', { class: 'li-row' }, h('span', { class: 'li-k' }, k),
+    link ? h('a', { class: 'li-v', href: v, title: 'Ouvrir ' + v, onclick: (e) => { e.preventDefault(); openLink(e, v); } }, v) : h('span', { class: 'li-v code' }, v),
+    h('button', { class: 'ghost small', onclick: async (e) => { const ok = await copyText(v); toast(ok ? `${k} copié` : 'Copie impossible : sélectionne le texte à la main', !ok); if (ok) { e.target.textContent = 'Copié ✓'; setTimeout(() => (e.target.textContent = 'Copier'), 1500); } } }, 'Copier'));
+  const tick = async () => {
+    if ($('#loginModal').hidden) return clearInterval(loginInfoTimer);
+    let r; try { r = await api('/api/login-info?' + q({ login })); } catch { return; }
+    const sig = (r.url || '') + '|' + (r.code || '');
+    if (sig === shown) return;
+    shown = sig; box.textContent = '';
+    if (r.url) box.append(row('Lien', r.url, true));
+    if (r.code) box.append(row('Code', r.code));
+    box.hidden = !r.url && !r.code;
+  };
+  loginInfoTimer = setInterval(tick, 1000); tick();
+}
+let loginKey = null, loginCodex = false; // loginCodex : la fenêtre ouverte est une connexion Codex (routes /api/codex-accounts)
 $('#loginCancel').addEventListener('click', async () => {
-  if (loginKey) { try { await api(`/api/accounts/${loginKey}/login`, { method: 'DELETE' }); toast('Connexion annulée'); } catch (e) { toast(e.message, true); } }
+  if (loginKey) { try { await api(loginCodex ? `/api/codex-accounts/${encodeURIComponent(loginKey)}/login` : `/api/accounts/${loginKey}/login`, { method: 'DELETE' }); toast('Connexion annulée'); } catch (e) { toast(e.message, true); } }
   closeLogin();
 });
 // Le collage dans le terminal peut échouer selon le navigateur : ce champ envoie le code (et Entrée) à la session
@@ -916,7 +1150,7 @@ function voiceAgentDone(p, slot, st, message) {
   const key = p.id + ':' + slot + ':' + (S.status[p.id][slot].attention.at || 0);
   if (Voice.spoken.has(key)) return;
   Voice.spoken.add(key);
-  const who = `${p.name} · agent ${slot + 1}`;
+  const who = `${p.name} · ${slot === MAIN_SLOT ? 'Main' : 'agent ' + (slot + 1)}`;
   const full = message ? message.replace(/\s+/g, ' ').trim() : '';
   voiceOpen();
   voiceLog(who, st === 'perm' ? 'demande ton autorisation' : st === 'ask' ? `te pose une question${full ? ' : ' + full : ''}` : (full || 'a terminé'), 'agent', { id: p.id, slot });
@@ -931,6 +1165,122 @@ $('#voiceClose').addEventListener('click', voiceClose);
 $('#voiceForm').addEventListener('submit', (e) => { e.preventDefault(); voiceStop(true); voiceSend($('#voiceInput').value.trim()); });
 if ('speechSynthesis' in window) speechSynthesis.getVoices();
 
+// ---------------------------------------------------------------- vue Équipe
+// Un rang par agent : numéro, nom de session Claude, état, consigne, et un point de situation en 2-3 phrases (Haiku).
+const T = { open: false, scope: store.get('teamScope', 'project'), data: null, timer: null };
+// État : le registre Claude (busy/idle) fait foi quand il existe ; sinon l'activité tmux récente, comme pour les pastilles
+const teamState = (a) => (a.claudeStatus === 'busy' || (a.claudeStatus !== 'idle' && S.now - a.activity < BUSY_MS) ? 'busy' : a.attention ? ({ permission: 'perm', question: 'ask' }[a.attention.kind] || 'attn') : 'idle');
+const TEAM_STATE = { busy: 'Travaille', idle: 'En attente', attn: 'A fini — à toi', perm: 'Attend ton autorisation', ask: 'Te pose une question' };
+const shortAgo = (t) => { const m = Math.round((S.now - t) / 60000); return m < 1 ? 'à l\'instant' : m < 60 ? `il y a ${m} min` : m < 1440 ? `il y a ${Math.floor(m / 60)} h` : `il y a ${Math.floor(m / 1440)} j`; };
+
+function toggleTeam(on) {
+  T.open = on == null ? !T.open : !!on;
+  $('#center').classList.toggle('team-on', T.open);
+  $('#team').hidden = !T.open;
+  $('#teamBtn').classList.toggle('on', T.open);
+  clearTimeout(T.timer);
+  if (T.open) pollTeam();
+  else S.decks.forEach((d) => d.panes.forEach((p) => p.scheduleFit()));
+}
+function setTeamScope(sc) {
+  T.scope = sc; store.set('teamScope', sc);
+  document.querySelectorAll('#teamScope button').forEach((b) => b.classList.toggle('on', b.dataset.scope === sc));
+  T.data = null; pollTeam();
+}
+async function pollTeam() {
+  clearTimeout(T.timer);
+  if (!T.open) return;
+  T.timer = setTimeout(pollTeam, 4000);
+  if (document.hidden) return;
+  const scope = T.scope === 'project' && S.current ? S.current : 'all';
+  try { T.data = await api(`/api/team?${q({ scope })}`); S.now = T.data.now; renderTeam(); } catch {}
+}
+function renderTeam() {
+  const d = T.data; if (!d) return;
+  const counts = { busy: 0, you: 0, idle: 0 };
+  const rows = d.agents.map((a) => { const st = teamState(a); if (st === 'busy') counts.busy++; else if (needsYou(st)) counts.you++; else counts.idle++; return { a, st }; });
+  const sum = $('#teamSummary'); sum.textContent = '';
+  sum.append(h('b', {}, String(d.agents.length)), ` agent${d.agents.length > 1 ? 's' : ''} · `, h('b', {}, String(counts.busy)), ' travaille' + (counts.busy > 1 ? 'nt' : ''), ' · ',
+    h('b', { class: counts.you ? 'you' : '' }, String(counts.you)), ' t\'attend' + (counts.you > 1 ? 'ent' : ''), ' · ', h('b', {}, String(counts.idle)), ' en attente');
+  const list = $('#teamList'); const sc = list.scrollTop; list.textContent = '';
+  if (!rows.length) list.append(h('div', { class: 'empty' }, 'Aucun agent en cours'));
+  let group = null;
+  for (const { a, st } of rows) {
+    if (T.scope === 'all' && a.projectName !== group) { group = a.projectName; list.append(h('div', { class: 'group' }, group)); }
+    const b = a.brief;
+    const row = h('div', { class: `trow st-${st}`, title: 'Ouvrir le terminal de cet agent', onclick: () => gotoAgent(a.project, a.slot) },
+      h('div', { class: 'id' },
+        h('span', { class: 'num' }, a.slot === MAIN_SLOT ? 'Main' : String(a.slot + 1), agentKind(a) ? setKindTag(h('span'), agentKind(a)) : null, T.scope !== 'all' && a.project !== S.current ? h('small', {}, a.projectName) : null),
+        h('span', { class: 'sname' + (a.name ? '' : ' none'), title: a.name ? 'Nom de cette session pour les autres Claude' : a.agent === 'codex' ? 'Nom de session inconnu pour cet agent Codex' : 'Nom inconnu : Claude Code trop ancien, il apparaîtra au prochain redémarrage' }, a.name || (isAgent(a) ? 'nom inconnu' : a.command || 'shell')),
+        h('span', { class: 'state' }, TEAM_STATE[st])),
+      h('div', { class: 'main' },
+        h('div', { class: 'task' + (a.task ? '' : ' none') }, a.task ? a.task.text : (isAgent(a) ? 'Pas encore de consigne' : 'Shell')),
+        h('div', { class: 'brief' + (b && b.text ? (b.stale ? ' stale' : '') : ' none') }, b && b.text ? b.text : b && b.pending ? 'Point de situation en cours de rédaction…' : isAgent(a) ? 'Pas encore de point de situation' : '')),
+      h('div', { class: 'side' },
+        b && b.text ? h('span', { title: 'Date du point de situation' + (b.stale ? ' — la conversation a avancé depuis, mise à jour en cours' : '') }, shortAgo(b.at)) : null,
+        b && b.pending && b.text ? h('span', { class: 'pending' }, 'mise à jour…') : null,
+        a.account && a.account !== 'default' && S.cfg && S.cfg.accounts ? h('span', { class: 'acct-tag', title: (a.agent === 'codex' ? 'Compte Codex : ' : 'Compte Claude : ') + accountLabel(a.account, a.agent) }, accountLabel(a.account, a.agent)) : null,
+        h('button', { class: 'go' }, 'Ouvrir ↗')));
+    list.append(row);
+  }
+  list.scrollTop = sc;
+}
+// Sauter sur un agent : ferme la vue Équipe, ouvre son projet, le fait apparaître et lui donne le focus
+async function gotoAgent(project, slot) {
+  toggleTeam(false);
+  if (S.current !== project) { if (!S.projects.some((p) => p.id === project)) return toast('Projet inconnu', true); await selectProject(project); }
+  const d = S.decks.get(project); const p = d && (slot === MAIN_SLOT ? d.mainPane : d.panes[slot]);
+  if (!p) return;
+  if (p.main) { if (d.mainCollapsed) d.toggleMain(); } else d.reveal(slot);
+  p.setFocus();
+  setTimeout(() => { p.el.scrollIntoView({ block: 'nearest' }); if (p.term) p.term.focus(); }, 50);
+}
+$('#teamBtn').addEventListener('click', () => toggleTeam());
+$('#teamClose').addEventListener('click', () => toggleTeam(false));
+document.querySelectorAll('#teamScope button').forEach((b) => b.addEventListener('click', () => setTeamScope(b.dataset.scope)));
+document.querySelectorAll('#teamScope button').forEach((b) => b.classList.toggle('on', b.dataset.scope === T.scope));
+document.addEventListener('visibilitychange', () => { if (!document.hidden && T.open) pollTeam(); });
+
+// ---------------------------------------------------------------- inviter l'acolyte sur le dépôt GitHub du projet
+// Un bouton dans la barre du projet : invite ton collaborateur habituel (config.invitee, sinon le plus fréquent sur tes
+// dépôts) sur le dépôt GitHub du projet. Caché sans dépôt GitHub, sans gh connecté, ou tant que le serveur ne répond pas.
+let inviteInfo = null;
+function renderInvite() {
+  const b = $('#inviteBtn'), v = inviteInfo;
+  b.hidden = !v || !v.invitee || !v.repo || !['invitable', 'pending', 'member', 'noadmin'].includes(v.state);
+  if (b.hidden) return;
+  // « Inviter » s'efface quand la fenêtre est étroite (style.css) : il reste « + pseudo », l'infobulle dit le reste
+  if (v.state === 'invitable' || v.state === 'noadmin') b.replaceChildren('+ ', h('span', { class: 'w' }, 'Inviter '), v.invitee);
+  else b.textContent = v.state === 'pending' ? `${v.invitee} invité` : `✓ ${v.invitee}`;
+  b.title = {
+    invitable: `Inviter ${v.invitee} comme collaborateur de ${v.repo} sur GitHub (accès en écriture)`,
+    noadmin: `Il faut être admin de ${v.repo} pour inviter ${v.invitee}`,
+    pending: `Invitation envoyée, en attente : ${v.invitee} doit l'accepter pour accéder à ${v.repo}`,
+    member: `${v.invitee} a déjà accès à ${v.repo}`,
+  }[v.state];
+  b.disabled = v.state !== 'invitable';
+  b.className = 'ghost inv-' + v.state;
+}
+async function refreshInvite(id) {
+  inviteInfo = null; renderInvite();
+  let v = null;
+  try { v = await api(`${P(id)}/invite`); } catch {}
+  if (S.current !== id) return; // on a changé de projet entre-temps
+  inviteInfo = v; renderInvite();
+}
+$('#inviteBtn').addEventListener('click', async () => {
+  const v = inviteInfo, id = S.current;
+  if (!v || v.state !== 'invitable') return;
+  if (!confirm(`Inviter ${v.invitee} sur ${v.repo} ?\nIl aura accès en écriture au dépôt GitHub.`)) return;
+  const b = $('#inviteBtn'); b.disabled = true; b.textContent = 'Invitation…';
+  try {
+    const r = await api(`${P(id)}/invite`, { method: 'POST' });
+    if (S.current === id) inviteInfo = r;
+    toast(r.state === 'member' ? `${v.invitee} a déjà accès à ${v.repo}` : `${v.invitee} invité sur ${v.repo}`);
+  } catch (e) { toast(e.message, true); }
+  if (S.current === id) renderInvite();
+});
+
 // ---------------------------------------------------------------- sélection projet
 async function selectProject(id) {
   const p = S.projects.find((x) => x.id === id);
@@ -939,6 +1289,7 @@ async function selectProject(id) {
   S.done.delete(id); store.set('done', [...S.done]);
   $('#projTitle').textContent = p.name;
   $('#projPath').textContent = p.path;
+  refreshInvite(id);
   renderAccounts();
   $('.empty-state') && $('.empty-state').remove();
   if (!S.decks.has(id)) S.decks.set(id, new Deck(id));
@@ -946,6 +1297,7 @@ async function selectProject(id) {
   S.decks.forEach((d, k) => d.show(k === id));
   renderSlotsCtl();
   renderProjects();
+  if (T.open) pollTeam();
   showFiles(id);
   autoResume(id);
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -1311,13 +1663,15 @@ document.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (mod && !e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); openPalette(); }
   else if (mod && !e.shiftKey && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleFiles(); }
+  else if (e.key === 'Escape' && T.open && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) toggleTeam(false);
   else if (e.ctrlKey && e.shiftKey && e.code === 'Space') { e.preventDefault(); voiceStart(); }
   else if (e.key === 'Escape' && !$('#voiceBar').hidden && document.activeElement === $('#voiceInput')) { voiceClose(); }
   else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); saveActive(); }
-  else if (e.altKey && /^[1-9]$/.test(e.key)) {
+  else if (e.altKey && /^[0-9]$/.test(e.key)) {
     e.preventDefault();
-    const d = S.decks.get(S.current); const p = d && d.panes[Number(e.key) - 1];
-    if (p) { d.reveal(p.slot); p.setFocus(); if (p.term) p.term.focus(); p.el.scrollIntoView({ block: 'nearest' }); }
+    const d = S.decks.get(S.current); const p = d && (e.key === '0' ? d.mainPane : d.panes[Number(e.key) - 1]);
+    if (p && p.main) { if (d.mainCollapsed) d.toggleMain(); else { p.setFocus(); if (p.term) p.term.focus(); } }
+    else if (p) { d.reveal(p.slot); p.setFocus(); if (p.term) p.term.focus(); p.el.scrollIntoView({ block: 'nearest' }); }
   }
 }, true);
 
@@ -1357,7 +1711,6 @@ dragGutter($('#gutterH'), (e) => {
   if (store.get('noFiles', false)) $('#app').classList.add('no-files');
   try { S.cfg = await api('/api/config'); } catch { return; }
   $('#hostName').textContent = S.cfg.host;
-  renderSwitch();
   setLayout(S.layout);
   await loadProjects();
   await pollStatus();

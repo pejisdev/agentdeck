@@ -35,11 +35,13 @@
     <ul id="projList"></ul>
     <section id="usage" title="Comptes Claude et limites de leur plan (comme /usage dans Claude Code)">
       <div class="usage-head"><span>Comptes Claude</span>
-        <label id="switchBox" class="switch-box" title="Si le compte prévu dépasse ce seuil sur une de ses limites, les nouveaux agents prennent le compte suivant" hidden>
-          <input type="checkbox" id="switchOn"> auto ≥ <input type="number" id="switchThr" min="10" max="100" step="5"> %
-        </label>
         <button id="addAccount" class="ghost small" title="Connecter un autre compte Claude">+ Compte</button></div>
       <div id="accountList"></div>
+    </section>
+    <section id="usageCodex" hidden title="Comptes Codex (OpenAI) et limites de leur plan, relevées au dernier tour Codex">
+      <div class="usage-head"><span>Comptes Codex</span>
+        <button id="addCodexAccount" class="ghost small" title="Connecter un autre compte Codex (ChatGPT)">+ Compte</button></div>
+      <div id="codexAccountList"></div>
     </section>
     <footer>
       <button id="addProj" class="ghost">+ Ajouter un projet</button>
@@ -53,6 +55,8 @@
       <span id="projPath" class="muted mono"></span>
       <select id="projAccount" class="acc-select" title="Compte Claude utilisé par les nouveaux agents de ce projet" hidden></select>
       <span class="spacer"></span>
+      <button id="inviteBtn" class="ghost" hidden></button>
+      <button id="teamBtn" class="ghost" title="Vue d'ensemble : qui est qui, qui parle à qui">⚇ Équipe</button>
       <div class="seg" id="layoutSeg">
         <button data-layout="grid" title="Grille 2×2">▦</button>
         <button data-layout="two" title="2 colonnes (les 2 autres agents restent accessibles en bas)">◫</button>
@@ -77,6 +81,18 @@
       </form>
     </div>
     <div id="decks"><div class="empty-state">Choisis un projet à gauche</div></div>
+    <section id="team" hidden>
+      <div class="team-top">
+        <div class="seg" id="teamScope">
+          <button data-scope="project" title="Les agents du projet affiché">Ce projet</button>
+          <button data-scope="all" title="Tous les projets">Tous</button>
+        </div>
+        <span id="teamSummary" class="muted"></span>
+        <span class="spacer"></span>
+        <button id="teamClose" class="ghost icon" title="Retour aux terminaux (Échap)">×</button>
+      </div>
+      <div id="teamList"></div>
+    </section>
   </main>
 
   <div class="gutter v" id="gutterV"></div>
@@ -164,6 +180,7 @@
       <button id="loginClose" class="ghost icon" title="Fermer la fenêtre (la connexion reste en cours)">×</button>
     </header>
     <p class="muted">Ouvre le lien affiché dans ton navigateur, connecte-toi avec le compte voulu, puis colle le code ici.</p>
+    <div id="loginInfo" class="login-info" hidden></div>
     <form id="loginCodeForm" class="repo-row">
       <input id="loginCode" class="filter" placeholder="Colle le code d'authentification ici puis Entrée" spellcheck="false" autocomplete="off">
       <button class="ghost small">Envoyer</button>

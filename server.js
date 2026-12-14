@@ -9,6 +9,7 @@ const { WebSocketServer } = require('ws');
 const pty = require('node-pty');
 const fs = require('fs');
 const fsp = fs.promises;
+const readline = require('readline');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
@@ -23,7 +24,23 @@ const TOKEN_FILE = path.join(DATA, 'token');
 const TMUX_SOCK = 'agentdeck';
 const TMUX_CONF = path.join(__dirname, 'tmux.conf');
 const DEFAULT_SLOTS = 4; // emplacements par projet, ajustables projet par projet (config.projectSlots)
-const MAX_SLOTS = 12;
+const MAX_SLOTS = 24;
+// Le Main : la session Claude orchestratrice en haut de chaque projet. Emplacement hors grille (jamais compté dans les
+// agents, ni renuméroté, ni repris comme agent). Ses conversations sont mémorisées pour que la reprise automatique ne
+// les rouvre jamais dans un emplacement d'agent.
+const MAIN_SLOT = 99;
+const ORCH_FILE = path.join(__dirname, 'data', 'orchestrators.json');
+let orchSids = new Set();
+try { orchSids = new Set(JSON.parse(fs.readFileSync(ORCH_FILE, 'utf8'))); } catch {}
+function noteOrch(sid) {
+  if (!sid || orchSids.has(sid)) return;
+  orchSids.add(sid);
+  fs.writeFile(ORCH_FILE, JSON.stringify([...orchSids].slice(-2000)), () => {});
+}
+// Consignes du Main : orchestrator-prompt.md, avec le chemin réel de la commande deck
+const ORCH_PROMPT = path.join(__dirname, 'data', 'orchestrator-prompt.md');
+fs.mkdirSync(path.join(__dirname, 'data'), { recursive: true });
+fs.writeFileSync(ORCH_PROMPT, fs.readFileSync(path.join(__dirname, 'orchestrator-prompt.md'), 'utf8').replace(/\{\{DECK\}\}/g, path.join(__dirname, 'bin', 'deck')));
 const IGNORE = new Set(['.git', '.agentdeck', 'node_modules', '.next', 'dist', 'build', 'target', '__pycache__', '.venv', 'venv', '.cache', '.turbo', 'coverage', '.pnpm-store']);
 const PROJECT_MARKERS = ['.git', 'CLAUDE.md', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'requirements.txt', 'foundry.toml'];
 const MAX_FILE = 5 * 1024 * 1024;
@@ -38,8 +55,6 @@ const DEFAULT_CONFIG = {
   staleDays: 30, // au-delà, le projet passe dans « Anciens » (replié)
   // À l'ouverture d'un projet sans agent : reprend les conversations des N derniers jours (sinon la dernière)
   autoResume: { enabled: true, days: 3, max: 4 },
-  // Bascule automatique : si le compte prévu dépasse ce % sur une de ses limites, les nouveaux agents prennent le compte suivant
-  accountSwitch: { enabled: false, threshold: 80 },
   // Contrôle vocal : modèle du dispatcher (claude -p, sur ton abonnement) et langue de reconnaissance/synthèse
   // stt : transcription côté serveur (OpenAI gpt-4o-transcribe, clé dans data/secrets.env ou l'environnement)
   // tts : voix de synthèse côté serveur (OpenAI gpt-4o-mini-tts, même clé) ; voix : ash, onyx, echo, verse, sage, alloy…
@@ -52,9 +67,13 @@ const DEFAULT_CONFIG = {
   // Comptes Claude : « default » = ~/.claude ; les autres ont leur propre dossier (CLAUDE_CONFIG_DIR) sous ~/.claude-accounts
   accounts: [{ key: 'default', label: 'Principal' }],
   projectAccounts: {}, // chemin du projet -> clé du compte à utiliser
-  projectSlots: {},    // chemin du projet -> nombre d'emplacements (défaut 4, max 12) ; au-delà de 4 la grille défile
+  projectSlots: {},    // chemin du projet -> nombre d'emplacements (défaut 4, max 24) ; au-delà de 4 la grille défile
+  // Consigne en gros dans l'en-tête de chaque agent : Haiku résume le sujet au 1er prompt puis tous les `every` prompts
+  task: { every: 5, model: 'haiku' },
   // Poste Windows : les liens des terminaux passent par le protocole agentdeck-open: (public/windows/agentdeck-links.cmd)
   windowsLinkHandler: false,
+  // Bouton « Inviter » d'un projet : pseudo GitHub à inviter sur le dépôt. Vide = ton collaborateur le plus fréquent.
+  invitee: '',
   // Tous les agents démarrent SANS demande de permission (--dangerously-skip-permissions), c'est le défaut voulu.
   // commandOf() ajoute le drapeau même si une vieille config.json ne l'a pas.
   commands: [
@@ -84,10 +103,30 @@ const accountDir = (a) => (a.key === 'default' ? path.join(HOME, '.claude') : pa
 const getAccount = (key) => config.accounts.find((a) => a.key === key) || config.accounts[0];
 const projectAccount = (projectPath) => getAccount(config.projectAccounts[projectPath] || 'default');
 config.projectSlots ||= {};
+delete config.accountSwitch; // bascule automatique de compte retirée (elle a coupé des agents) : un agent garde toujours le compte prévu
 const slotsOf = (projectPath) => Math.max(1, Math.min(MAX_SLOTS, Number(config.projectSlots[projectPath]) || DEFAULT_SLOTS));
+const validSlot = (p, slot) => (Number.isInteger(slot) && slot >= 0 && slot < slotsOf(p.path)) || slot === MAIN_SLOT;
 const slotNames = (p) => Array.from({ length: slotsOf(p.path) }, (_, i) => sessionName(p.id, i));
 // Variables d'environnement à injecter dans la session tmux d'un compte
 const accountEnv = (a) => (a.key === 'default' ? [] : ['-e', 'CLAUDE_CONFIG_DIR=' + accountDir(a)]);
+// Au démarrage : chaque compte doit pointer vers le commun. Le CLAUDE.md d'un compte peut devenir une copie figée au
+// lieu d'un lien → on recrée les liens manquants et on remplace
+// une copie de CLAUDE.md par le lien (l'ancienne est gardée à côté en .bak-<date>).
+for (const a of config.accounts) {
+  if (a.key === 'default') continue;
+  const dir = accountDir(a);
+  if (!fs.existsSync(dir)) continue;
+  for (const item of SHARED_ITEMS) {
+    const src = path.join(HOME, '.claude', item), dst = path.join(dir, item);
+    try {
+      if (!fs.existsSync(src)) continue;
+      const st = fs.lstatSync(dst, { throwIfNoEntry: false });
+      if (st && item === 'CLAUDE.md' && !st.isSymbolicLink()) fs.renameSync(dst, dst + '.bak-' + new Date().toISOString().slice(0, 10));
+      else if (st) continue;
+      fs.symlinkSync(src, dst);
+    } catch (e) { console.error('liens du compte', a.key, item, e.message); }
+  }
+}
 
 async function createAccount(label) {
   const base = String(label || '').trim();
@@ -117,7 +156,7 @@ async function removeAccount(key) {
   const a = config.accounts.find((x) => x.key === key);
   if (!a || key === 'default') throw Object.assign(new Error('compte introuvable ou non supprimable'), { status: 400 });
   const live = await listSessions();
-  if (Object.entries(slotsState).some(([n, r]) => r.account === key && live[n])) throw Object.assign(new Error('des agents tournent encore avec ce compte'), { status: 409 });
+  if (Object.entries(slotsState).some(([n, r]) => r.account === key && !isCodexRec(r) && live[n])) throw Object.assign(new Error('des agents tournent encore avec ce compte'), { status: 409 });
   try { await tmux('kill-session', '-t', '=' + loginSession(key)); } catch {}
   const dir = accountDir(a);
   if (dir.startsWith(ACCOUNTS_DIR + path.sep)) await fsp.rm(dir, { recursive: true, force: true }); // les liens symboliques sont retirés, pas leurs cibles
@@ -141,27 +180,6 @@ async function accountIdentity(a) {
   return out;
 }
 const loginSession = (key) => `adlogin_${key}`;
-
-// Choix du compte au lancement : celui prévu, sauf s'il est « chaud » et que la bascule auto est active.
-// Chaud = non connecté, ou une de ses limites (session, semaine…) au-dessus du seuil.
-async function pickAccount(preferred) {
-  const sw = config.accountSwitch || {};
-  if (!sw.enabled || config.accounts.length < 2) return { account: preferred, switched: false };
-  const thr = Number(sw.threshold) || 80;
-  const hot = async (a) => {
-    const u = await fetchUsage(a);
-    if (!u.data) return true; // pas de token ou API en échec : on évite ce compte
-    return u.data.limits.some((l) => l.percent >= thr);
-  };
-  if (!(await hot(preferred))) return { account: preferred, switched: false };
-  const order = config.accounts;
-  const i = order.findIndex((a) => a.key === preferred.key);
-  for (let k = 1; k < order.length; k++) {
-    const a = order[(i + k) % order.length];
-    if (!(await hot(a))) return { account: a, switched: true };
-  }
-  return { account: preferred, switched: false }; // tout le monde est chaud : on garde le compte prévu
-}
 
 // ---------- attention (agent qui attend) ----------
 // Les hooks Claude (hooks/agent-event.sh, installés dans ~/.claude/settings.json au démarrage) écrivent
@@ -310,7 +328,7 @@ async function lastActivity(root) {
     };
     await walk(root, '', 0);
   }
-  await bump(path.join(HOME, '.claude/projects', root.replace(/[^A-Za-z0-9]/g, '-')));
+  for (const a of config.accounts) await bump(path.join(accountDir(a), 'projects', root.replace(/[^A-Za-z0-9]/g, '-')));
   activityCache.set(root, { at: Date.now(), ts });
   return ts;
 }
@@ -340,15 +358,35 @@ const tmux = (...args) => run('tmux', ['-L', TMUX_SOCK, '-f', TMUX_CONF, ...args
 
 async function listSessions() {
   try {
-    const out = await tmux('list-sessions', '-F', '#{session_name}\t#{session_activity}\t#{session_attached}\t#{pane_current_command}');
+    const out = await tmux('list-sessions', '-F', '#{session_name}\t#{session_activity}\t#{session_attached}\t#{pane_current_command}\t#{pane_title}');
     const map = {};
     for (const line of out.trim().split('\n')) {
-      const [name, activity, attached, command] = line.split('\t');
-      if (name) map[name] = { activity: Number(activity) * 1000, attached: Number(attached), command };
+      const [name, activity, attached, command, ...title] = line.split('\t');
+      if (!name) continue;
+      map[name] = { activity: Number(activity) * 1000, attached: Number(attached), command };
+      // Codex : l'état vient du titre du terminal (Working / Ready / Action Required), plus sûr que l'activité de l'écran
+      const rec = slotsState[name];
+      if (rec && rec.agent === 'codex' && !SHELLS.has(command)) {
+        let st = codex.titleState(title.join('\t'));
+        // Titre jamais posé depuis plus d'une minute : Codex est bloqué sur un écran de démarrage (connexion, confiance,
+        // migration de modèle…), qui ne pose pas de titre. On le signale comme une question en attente.
+        if (st) codexNoTitle.delete(name);
+        else { if (!codexNoTitle.has(name)) codexNoTitle.set(name, Date.now()); if (Date.now() - codexNoTitle.get(name) > 60000) st = 'action'; }
+        if (st === 'busy') map[name].activity = Date.now();
+        else if (st === 'ready' || st === 'action') map[name].activity = Math.min(map[name].activity, Date.now() - 10000);
+        if (st === 'action') { if (!codexActionAt.has(name)) codexActionAt.set(name, Date.now()); map[name].codexAction = codexActionAt.get(name); }
+        else codexActionAt.delete(name);
+      }
     }
     return map;
   } catch { return {}; } // pas de serveur tmux = aucune session
 }
+
+// Codex affiche « Action Required » dans son titre quand un écran attend une réponse (menu, confirmation) : même pastille
+// « attend ton autorisation » que Claude. Horodatage = première fois vue (deck wait compare les signaux par leur date).
+const codexActionAt = new Map();
+const codexNoTitle = new Map(); // session -> première fois vue sans titre d'état Codex
+const codexAttention = (s, att) => (s && s.codexAction && !(att && (att.kind === 'permission' || att.kind === 'question')) ? { kind: 'permission', at: s.codexAction, message: 'Codex attend une réponse dans son terminal' } : att);
 
 async function hasSession(name) {
   try { await tmux('has-session', '-t', '=' + name); return true; } catch { return false; }
@@ -415,10 +453,46 @@ function currentSessionId(name, rec) {
 const SKIP_PERMS = '--dangerously-skip-permissions';
 // Toute commande `claude` lancée par le cockpit tourne en bypass permissions, quoi que dise config.json
 const withSkipPerms = (cmd) => (/^claude\b/.test(cmd) && !cmd.includes(SKIP_PERMS) ? cmd.replace(/^claude\b/, 'claude ' + SKIP_PERMS) : cmd);
-const commandOf = (key) => withSkipPerms((config.commands.find((x) => x.key === key) || config.commands[0]).cmd);
+// Le Main orchestre et ne fait pas le travail : pas de sous-agents ni d'édition de fichiers (2026-12-13, hiérarchie
+// voulue : Main → agents des terminaux → leurs sous-agents). Il garde Bash (commande deck) et la lecture pour vérifier.
+const ORCH_DENY = 'Agent,Task,Edit,MultiEdit,Write,NotebookEdit';
+const commandOf = (key) => (key === 'orchestrator' ? `claude ${SKIP_PERMS} --disallowedTools ${ORCH_DENY} --append-system-prompt-file ${ORCH_PROMPT}` : withSkipPerms((config.commands.find((x) => x.key === key) || config.commands[0]).cmd));
 const baseCmd = (key) => commandOf(key).replace(/\s--continue\b/, '');
 // --resume échoue si la conversation n'a jamais reçu de message (pas de transcript) : on la recrée avec le même ID
-const hasTranscript = (project, sid) => fs.existsSync(path.join(HOME, '.claude/projects', project.replace(/[^A-Za-z0-9]/g, '-'), sid + '.jsonl'));
+// Chaque compte Claude a son dossier de config, donc ses propres transcripts (<config>/projects/<projet>/<id>.jsonl).
+// Les IDs de conversation sont uniques : on cherche dans tous les comptes, le compte principal par défaut.
+const transcriptRel = (project, sid) => path.join('projects', project.replace(/[^A-Za-z0-9]/g, '-'), sid + '.jsonl');
+const transcriptAccount = (project, sid) => config.accounts.find((a) => fs.existsSync(path.join(accountDir(a), transcriptRel(project, sid)))) || null;
+const transcriptPath = (project, sid) => path.join(accountDir(transcriptAccount(project, sid) || getAccount('default')), transcriptRel(project, sid));
+const hasTranscript = (project, sid) => !!transcriptAccount(project, sid);
+// Vue « Équipe » : noms de session Claude ↔ emplacements, et messages échangés entre agents (team.js)
+const team = require('./team')({ DATA, HOME, run, transcriptPath: (project, sid) => convPath(project, sid), codexExchanges: (file, clean) => codex.recentForBrief(file, clean), configDirs: () => config.accounts.map(accountDir), model: () => (config.task && config.task.model) || 'haiku' });
+// ---------- Codex (OpenAI Codex CLI), agent de première classe à côté de Claude : codex.js ----------
+// Un emplacement Codex a dans slotsState { agent: 'codex', cmdKey: 'codex', account: <clé de compte Codex> }.
+// Ses conversations sont les rollouts de $CODEX_HOME/sessions ; leur ID (UUIDv7) arrive par le hook SessionStart.
+const SHELLS = new Set(['bash', 'zsh', 'sh', 'dash', 'fish']);
+const codex = require('./codex')({ HOME, ROOT: __dirname, run });
+if (!Array.isArray(config.codexAccounts) || !config.codexAccounts.some((a) => a.key === 'default')) config.codexAccounts = [{ key: 'default', label: 'Principal' }, ...(config.codexAccounts || []).filter((a) => a.key !== 'default')];
+config.projectCodexAccounts ||= {};
+for (const a of config.codexAccounts) if (a.key !== 'default' && fs.existsSync(codex.homeOf(a))) codex.linkShared(a);
+const getCodexAccount = (key) => config.codexAccounts.find((a) => a.key === key) || config.codexAccounts[0];
+const projectCodexAccount = (projectPath) => getCodexAccount(config.projectCodexAccounts[projectPath] || 'default');
+// Prompt agent de Claude (agent-prompt.md, règle [Main] comprise), passé à Codex en developer_instructions
+const codexInstructions = () => { try { return fs.readFileSync(path.join(__dirname, 'agent-prompt.md'), 'utf8').trim(); } catch { return ''; } };
+const codexCmd = (project, opts = {}) => codex.command({ cwd: project, instructions: codexInstructions(), ...opts });
+// Conversation d'un emplacement, Claude ou Codex : chemin du fichier (synchrone, rollouts Codex en cache) et existence
+const convPath = (project, sid) => (codex.isCodexSid(sid) ? codex.cachedFile(sid) || path.join(DATA, 'missing-rollout') : transcriptPath(project, sid));
+const hasConv = async (project, sid) => (codex.isCodexSid(sid) ? !!(await codex.findRollout(sid, config.codexAccounts)) : hasTranscript(project, sid));
+// Genre d'agent affiché (badge) : codex, claude, ou shell quand l'agent est sorti
+const agentKind = (rec, s) => (!s || SHELLS.has(s.command) ? 'shell' : rec && rec.agent === 'codex' ? 'codex' : s.command === 'claude' || (rec && rec.cmdKey !== 'shell') ? 'claude' : 'shell');
+const isCodexRec = (rec) => !!(rec && rec.agent === 'codex');
+// Commande de (re)lancement d'un emplacement d'après son enregistrement : Codex reprend sa conversation si elle existe
+async function relaunchCmd(rec, sid) {
+  if (isCodexRec(rec)) return codexCmd(rec.project, sid && (await codex.findRollout(sid, config.codexAccounts)) ? { resume: sid } : {});
+  const cmd = commandOf(rec.cmdKey);
+  return /^claude\b/.test(cmd) && sid ? resumeCmd(rec.cmdKey, sid, rec.project) : cmd;
+}
+
 // État de la reprise auto : conversations fermées à la main, projets où tout a été arrêté volontairement
 const AUTO_FILE = path.join(DATA, 'autoresume.json');
 let autoState = { dismissed: [], suppressed: [] };
@@ -438,26 +512,126 @@ async function readSlice(file, fromEnd, len) {
 
 // Conversations interactives (pas les `claude -p` des scripts) d'un projet, de la plus récente à la plus ancienne.
 // La date vient du dernier message (les fichiers migrés ont tous la date de la migration).
+// Chaque conversation porte le compte Claude qui la détient : on la reprend avec ce compte-là (sinon --resume ne la trouve pas).
 async function resumableConversations(project) {
-  const dir = path.join(HOME, '.claude/projects', project.replace(/[^A-Za-z0-9]/g, '-'));
-  let files = [];
-  try { files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.jsonl')); } catch { return []; }
   const live = new Set(Object.entries(slotsState).filter(([, r]) => !r.stopped).map(([n, r]) => currentSessionId(n, r)));
-  const out = [];
-  for (const f of files) {
-    const sid = f.slice(0, -6);
-    if (autoState.dismissed.includes(sid) || live.has(sid)) continue;
-    const fp = path.join(dir, f);
-    try {
-      const head = (await readSlice(fp, false, 256 * 1024)).text;
-      if (!/"entrypoint":"cli"/.test(head) || !/"type":"user"/.test(head)) continue;
-      const tail = (await readSlice(fp, true, 256 * 1024)).text;
-      const stamps = [...tail.matchAll(/"timestamp":"([^"]+)"/g)];
-      const t = stamps.length ? Date.parse(stamps[stamps.length - 1][1]) : 0;
-      out.push({ sid, t });
-    } catch {}
+  const out = [], seen = new Set();
+  for (const a of config.accounts) {
+    const dir = path.join(accountDir(a), 'projects', project.replace(/[^A-Za-z0-9]/g, '-'));
+    let files = [];
+    try { files = (await fsp.readdir(dir)).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+    for (const f of files) {
+      const sid = f.slice(0, -6);
+      if (seen.has(sid) || autoState.dismissed.includes(sid) || live.has(sid) || orchSids.has(sid)) continue;
+      seen.add(sid);
+      const fp = path.join(dir, f);
+      try {
+        const head = (await readSlice(fp, false, 256 * 1024)).text;
+        if (!/"entrypoint":"cli"/.test(head) || !/"type":"user"/.test(head)) continue;
+        const tail = (await readSlice(fp, true, 256 * 1024)).text;
+        const stamps = [...tail.matchAll(/"timestamp":"([^"]+)"/g)];
+        const t = stamps.length ? Date.parse(stamps[stamps.length - 1][1]) : 0;
+        out.push({ sid, t, account: a.key });
+      } catch {}
+    }
   }
+  // Conversations Codex du même dossier (rollouts de chaque compte Codex)
+  try {
+    for (const c of await codex.conversations(project, config.codexAccounts, Math.max(3, (config.autoResume && config.autoResume.days) || 3) + 27)) {
+      if (seen.has(c.sid) || autoState.dismissed.includes(c.sid) || live.has(c.sid) || orchSids.has(c.sid)) continue;
+      seen.add(c.sid);
+      out.push({ ...c, agent: 'codex' });
+    }
+  } catch (e) { console.error('conversations Codex', e.message); }
   return out.sort((a, b) => b.t - a.t);
+}
+
+// ---------- consigne de l'agent (en gros dans l'en-tête) ----------
+// Le hook UserPromptSubmit (hooks/agent-event.sh) journalise chaque demande dans data/prompts/<conversation>.
+// Au premier prompt puis tous les config.task.every, Haiku résume le sujet de fond en une dizaine de mots
+// (data/tasks.json, par ID de conversation). Un texte saisi à la main prend le dessus ; vide = retour au résumé.
+// Conversations lancées avant le journal : les demandes sont relues dans le transcript Claude.
+const TASKS_FILE = path.join(DATA, 'tasks.json');
+const PROMPTS_DIR = path.join(DATA, 'prompts');
+fs.mkdirSync(PROMPTS_DIR, { recursive: true });
+let tasksState = {}; // sid -> { manual?, auto?, n (nb de demandes au dernier résumé), at }
+try { tasksState = JSON.parse(fs.readFileSync(TASKS_FILE, 'utf8')); } catch {}
+const saveTasks = () => fs.writeFileSync(TASKS_FILE, JSON.stringify(tasksState, null, 2));
+const TASK_MAX = 300;
+const taskText = (s) => String(s || '').replace(/\S*\.agentdeck\/pastes\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, TASK_MAX);
+const TASK_SYSTEM = "Tu nommes la fenêtre d'un agent de code dans un cockpit. On te donne la première demande d'un développeur à cet agent, puis ses demandes les plus récentes. Réponds par un seul titre en français, 10 mots maximum, qui dit sur quoi l'agent travaille en ce moment : le sujet de fond, pas le dernier détail. Pas de guillemets, pas de point final, pas de préambule.";
+
+// Texte d'une entrée « user » du transcript si c'est une vraie demande humaine (ni commande slash, ni message système, ni résumé de compaction)
+function humanPrompt(line) {
+  if (!line.includes('"type":"user"')) return '';
+  let j; try { j = JSON.parse(line); } catch { return ''; }
+  if (j.type !== 'user' || j.isMeta || j.isSidechain) return '';
+  const c = j.message && j.message.content;
+  const t = taskText(typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join(' ') : '');
+  return !t || t.startsWith('<') || t.startsWith('/') || /^This session is being continued/.test(t) ? '' : t;
+}
+// Demandes humaines d'un transcript : les `first` premières, puis les `last` dernières (lecture ligne à ligne ; une image collée fait des lignes de plusieurs Mo)
+async function transcriptPrompts(file, first = 1, last = 12, maxBytes = 16 * 1024 * 1024) {
+  const { size } = await fsp.stat(file);
+  const head = [], tail = [];
+  const scan = async (opts, onLine) => {
+    const rl = readline.createInterface({ input: fs.createReadStream(file, opts), crlfDelay: Infinity });
+    try { for await (const line of rl) if (onLine(humanPrompt(line))) break; } finally { rl.close(); }
+  };
+  await scan({ end: Math.min(size, maxBytes) }, (t) => { if (t) head.push(t); return head.length >= first; });
+  if (size > maxBytes) await scan({ start: size - maxBytes }, (t) => { if (t) tail.push(t); return false; }); // on ignore la ligne coupée au début : pas une demande
+  else await scan({}, (t) => { if (t) tail.push(t); return false; });
+  return { first: head, last: tail.slice(-last) };
+}
+async function promptLog(sid) {
+  try { return (await fsp.readFile(path.join(PROMPTS_DIR, sid), 'utf8')).split('\n').filter(Boolean).map((l) => { try { return taskText(JSON.parse(l).prompt); } catch { return ''; } }).filter(Boolean); }
+  catch { return []; }
+}
+const summarizing = new Set();
+async function summarize(project, sid, n) {
+  if (summarizing.has(sid) || summarizing.size >= 3) return; // au plus 3 Haiku à la fois ; le reste repassera au prochain sondage
+  summarizing.add(sid);
+  const t = (tasksState[sid] ||= {});
+  try {
+    const cx = codex.isCodexSid(sid) && (await codex.findRollout(sid, config.codexAccounts));
+    const file = cx ? cx.file : transcriptPath(project, sid);
+    let first = [], last = await promptLog(sid);
+    try {
+      const tp = cx ? await codex.prompts(file, 1, last.length ? 0 : 12, taskText) : await transcriptPrompts(file, 1, last.length ? 0 : 12);
+      first = tp.first;
+      if (!last.length) last = tp.last; // conversation lancée avant le journal des demandes
+    } catch {}
+    if (!last.length && !first.length) return;
+    const prompt = `Projet : ${path.basename(project)}\n\n## Première demande\n${first[0] || '(inconnue)'}\n\n## Demandes récentes (de la plus ancienne à la plus récente)\n${last.slice(-12).map((p) => '- ' + p.slice(0, 300)).join('\n')}`;
+    const env = { ...process.env };
+    delete env.AGENTDECK_SESSION; delete env.CLAUDE_CONFIG_DIR;
+    const args = ['-p', '--no-session-persistence', '--output-format', 'text', '--model', (config.task && config.task.model) || 'haiku', '--tools', '', '--max-turns', '1', '--system-prompt', TASK_SYSTEM, prompt];
+    const raw = await run('claude', args, { cwd: HOME, env, timeout: 60000 });
+    const text = taskText(raw.split('\n').map((l) => l.trim()).filter(Boolean)[0] || '').replace(/^["«»\s]+|["«»\s.]+$/g, '').slice(0, 120);
+    if (text) t.auto = text;
+  } catch (e) { console.error('résumé de consigne :', sid, String(e.stderr || e.message || e).slice(0, 300)); }
+  finally { t.n = n; t.at = Date.now(); saveTasks(); summarizing.delete(sid); }
+}
+const promptCounts = new Map(); // sid -> { size, n }
+async function promptCount(sid) {
+  let size = 0;
+  try { size = (await fsp.stat(path.join(PROMPTS_DIR, sid))).size; } catch { return 0; }
+  const c = promptCounts.get(sid);
+  if (c && c.size === size) return c.n;
+  const n = (await promptLog(sid)).length;
+  promptCounts.set(sid, { size, n });
+  return n;
+}
+async function taskOf(project, sid) {
+  if (!sid) return null;
+  const t = tasksState[sid] || {};
+  if (t.manual) return { text: t.manual, manual: true };
+  const n = await promptCount(sid);
+  const every = Math.max(1, Number(config.task && config.task.every) || 5);
+  // Premier résumé dès qu'on connaît la conversation (même sans journal : relecture du transcript), puis tous les `every` prompts
+  const due = t.n === undefined ? await hasConv(project, sid) : n > t.n && n % every === 0;
+  if (due && !summarizing.has(sid) && !(t.n === undefined && t.at > Date.now() - 600000)) summarize(project, sid, n);
+  return t.auto ? { text: t.auto } : null;
 }
 
 const resumeCmd = (key, sid, project) => `${baseCmd(key === 'continue' ? 'claude' : key)} ${hasTranscript(project, sid) ? '--resume' : '--session-id'} ${sid}`;
@@ -468,11 +642,12 @@ const resumeCmd = (key, sid, project) => `${baseCmd(key === 'continue' ? 'claude
 // protection contre les rm catastrophiques est reprise par ~/.claude/hooks/rm-guard.py (refus sans question).
 // Ne fonctionne que s'il n'y a aucun hook PermissionRequest dans les réglages (2026-11-30).
 const UNATTENDED_ENV = ['-e', 'CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS=1'];
-async function spawnSlot(name, cwd, cmd, size = {}, account = getAccount('default')) {
+// kind 'codex' : `account` est un compte Codex (CODEX_HOME), sinon un compte Claude (CLAUDE_CONFIG_DIR)
+async function spawnSlot(name, cwd, cmd, size = {}, account = getAccount('default'), kind = 'claude') {
   await clearAttention(name);
   const cols = Math.max(20, Math.min(500, Number(size.cols) || 160));
   const rows = Math.max(5, Math.min(200, Number(size.rows) || 40));
-  await tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', String(cols), '-y', String(rows), '-e', 'AGENTDECK_SESSION=' + name, '-e', 'AGENTDECK_ACCOUNT=' + account.key, ...UNATTENDED_ENV, ...accountEnv(account), 'bash', '-l');
+  await tmux('new-session', '-d', '-s', name, '-c', cwd, '-x', String(cols), '-y', String(rows), '-e', 'AGENTDECK_SESSION=' + name, '-e', 'AGENTDECK_ACCOUNT=' + account.key, '-e', 'AGENTDECK_PROJECT=' + name.split('_')[1], '-e', `AGENTDECK_URL=http://127.0.0.1:${PORT}`, ...UNATTENDED_ENV, ...(kind === 'codex' ? [...codex.envOf(account), '-e', 'NODE_NO_WARNINGS=1'] : accountEnv(account)), 'bash', '-l');
   if (cmd) await tmux('send-keys', '-t', '=' + name + ':', cmd, 'Enter');
 }
 
@@ -489,9 +664,12 @@ async function restoreSlots() {
   for (const [name, rec] of Object.entries(slotsState)) {
     if (rec.stopped || live[name] || !fs.existsSync(rec.project)) continue;
     const sid = currentSessionId(name, rec);
-    let cmd = commandOf(rec.cmdKey);
-    if (/^claude\b/.test(cmd) && sid) cmd = resumeCmd(rec.cmdKey, sid, rec.project);
-    try { await spawnSlot(name, rec.project, cmd, {}, getAccount(rec.account || projectAccount(rec.project).key)); console.log('restauré', name, sid || ''); } catch (e) { console.error('restauration', name, e.message); }
+    const cx = isCodexRec(rec);
+    try {
+      const cmd = await relaunchCmd(rec, sid);
+      await spawnSlot(name, rec.project, cmd, {}, cx ? getCodexAccount(rec.account) : getAccount(rec.account || projectAccount(rec.project).key), cx ? 'codex' : 'claude');
+      console.log('restauré', name, cx ? 'codex' : '', sid || '');
+    } catch (e) { console.error('restauration', name, e.message); }
   }
   saveSlots();
 }
@@ -544,7 +722,7 @@ const withProject = (fn) => wrap(async (req, res) => {
   return fn(req, res, p);
 });
 
-app.get('/api/config', (req, res) => res.json({ host: os.hostname(), slots: DEFAULT_SLOTS, maxSlots: MAX_SLOTS, staleDays: config.staleDays, commands: config.commands.map(({ key, label }) => ({ key, label })), accounts: config.accounts, projectAccounts: config.projectAccounts, accountSwitch: config.accountSwitch, windowsLinkHandler: !!config.windowsLinkHandler, cloneRoot: cloneRoot(), voice: { ...config.voice, stt: !!secret('OPENAI_API_KEY'), tts: !!secret('OPENAI_API_KEY') } }));
+app.get('/api/config', wrap(async (req, res) => res.json({ host: os.hostname(), slots: DEFAULT_SLOTS, maxSlots: MAX_SLOTS, staleDays: config.staleDays, commands: commandList(), codex: await codex.detect(), codexAccounts: config.codexAccounts.map(({ key, label }) => ({ key, label })), accounts: config.accounts, projectAccounts: config.projectAccounts, windowsLinkHandler: !!config.windowsLinkHandler, cloneRoot: cloneRoot(), voice: { ...config.voice, stt: !!secret('OPENAI_API_KEY'), tts: !!secret('OPENAI_API_KEY') } })));
 
 app.get('/api/projects', wrap(async (req, res) => res.json(await discoverProjects(req.query.refresh === '1'))));
 
@@ -590,12 +768,14 @@ app.delete('/api/projects/:id', withProject(async (req, res, p) => {
 // État de toutes les sessions, pour les pastilles d'activité
 app.get('/api/status', wrap(async (req, res) => {
   const sessions = await listSessions();
+  await team.scanSessions();
   const out = {};
   for (const [name, s] of Object.entries(sessions)) {
     const m = /^ad_([0-9a-f]{10})_(\d+)$/.exec(name);
     if (!m) continue;
     const rec = slotsState[name];
-    (out[m[1]] ||= {})[m[2]] = { ...s, account: (rec && rec.account) || 'default', attention: await readAttention(name) };
+    if (Number(m[2]) === MAIN_SLOT && rec) noteOrch(currentSessionId(name, rec));
+    (out[m[1]] ||= {})[m[2]] = { ...s, agent: agentKind(rec, s), account: (rec && rec.account) || 'default', attention: codexAttention(s, await readAttention(name)), task: rec ? await taskOf(rec.project, currentSessionId(name, rec)) : null, name: team.nameOf(name), claudeStatus: team.claudeStatusOf(name) };
   }
   const resumable = {};
   for (const [name, rec] of Object.entries(slotsState)) {
@@ -603,6 +783,28 @@ app.get('/api/status', wrap(async (req, res) => {
     if (m && !sessions[name] && currentSessionId(name, rec)) (resumable[m[1]] ||= {})[m[2]] = true;
   }
   res.json({ now: Date.now(), sessions: out, resumable });
+}));
+
+// Vue « Équipe » : tous les agents (d'un projet ou de tous) avec leur nom de session, leur état, leur consigne et un point
+// de situation en 2-3 phrases (Haiku, régénéré quand la conversation avance). ?scope=<id projet> ou all.
+app.get('/api/team', wrap(async (req, res) => {
+  const scope = req.query.scope && req.query.scope !== 'all' ? String(req.query.scope) : null;
+  const [sessions, projects] = await Promise.all([listSessions(), discoverProjects()]);
+  await team.scanSessions();
+  const byId = Object.fromEntries(projects.map((p) => [p.id, p]));
+  const agents = [];
+  for (const [name, s] of Object.entries(sessions)) {
+    const m = /^ad_([0-9a-f]{10})_(\d+)$/.exec(name);
+    if (!m || (scope && m[1] !== scope)) continue;
+    const rec = slotsState[name];
+    const sid = rec ? currentSessionId(name, rec) : null;
+    const task = rec ? await taskOf(rec.project, sid) : null;
+    agents.push({ project: m[1], projectName: (byId[m[1]] || {}).name || '?', slot: Number(m[2]), activity: s.activity, command: s.command,
+      name: team.nameOf(name), claudeStatus: team.claudeStatusOf(name), account: (rec && rec.account) || 'default', agent: agentKind(rec, s),
+      attention: codexAttention(s, await readAttention(name)), task, brief: rec && (s.command === 'claude' || agentKind(rec, s) === 'codex') ? await team.briefOf(rec.project, sid, task && task.text) : null });
+  }
+  agents.sort((x, y) => x.projectName.localeCompare(y.projectName) || x.slot - y.slot);
+  res.json({ now: Date.now(), agents });
 }));
 
 // ---------- usage Claude (limites du plan) ----------
@@ -673,11 +875,12 @@ app.get('/api/accounts', wrap(async (req, res) => {
       plan: usage.plan || id.plan, tier: usage.tier || id.tier,
       usage: { limits: usage.limits, extra: usage.extra, error: u.error, stale: !!(u.error && u.data), at: u.at },
       projects: a.key === 'default' ? projects.filter((p) => !config.projectAccounts[p.path]).length : projects.filter((p) => config.projectAccounts[p.path] === a.key).length,
-      agents: Object.entries(slotsState).filter(([n, r]) => live[n] && ((r.account || 'default') === a.key)).length,
+      agents: Object.entries(slotsState).filter(([n, r]) => live[n] && !isCodexRec(r) && ((r.account || 'default') === a.key)).length,
       loginOpen: !!live[loginSession(a.key)],
     };
   }));
-  res.json({ now: Date.now(), accounts: out, projectAccounts: config.projectAccounts });
+  const codexAccounts = await Promise.all(config.codexAccounts.map((a) => codexAccountInfo(a, live, req.query.refresh === '1')));
+  res.json({ now: Date.now(), accounts: out, projectAccounts: config.projectAccounts, codexAccounts, projectCodexAccounts: config.projectCodexAccounts });
 }));
 
 app.post('/api/accounts', wrap(async (req, res) => {
@@ -725,11 +928,108 @@ app.delete('/api/accounts/:key/login', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/account-switch', wrap(async (req, res) => {
-  const b = req.body || {};
-  config.accountSwitch = { enabled: !!b.enabled, threshold: Math.max(10, Math.min(100, Number(b.threshold) || 80)) };
+// ---------- comptes Codex ----------
+// Même principe que les comptes Claude : « default » = ~/.codex, les autres = un CODEX_HOME sous ~/.codex-accounts.
+// Connexion : `codex login --device-auth` dans une session tmux dédiée (lien + code à usage unique à saisir sur
+// auth.openai.com). Usage : codex.usage() (app-server, sinon dernier relevé d'une conversation). Jamais de bascule auto.
+const codexLoginSession = (key) => `adlogin_cx_${key}`;
+// Boutons de lancement : la commande « codex » est ajoutée après Claude/Reprendre (les config.json existantes ne l'ont pas)
+function commandList() {
+  const list = config.commands.filter((c) => c.key !== 'codex').map(({ key, label }) => ({ key, label }));
+  const at = list.findIndex((c) => c.key === 'shell');
+  list.splice(at < 0 ? list.length : at, 0, { key: 'codex', label: 'Codex' });
+  return list;
+}
+async function codexAccountInfo(a, live, refresh) {
+  const [id, u] = await Promise.all([codex.identity(a), codex.usage(a, refresh)]);
+  const d = u.data || {};
+  return {
+    key: a.key, label: a.label, isDefault: a.key === 'default', ...id, plan: id.plan || d.plan || null,
+    usage: { limits: d.limits || [], error: u.error, stale: !!(u.error && u.data), at: d.measuredAt || null, source: d.source || null },
+    projects: (await discoverProjects()).filter((p) => (config.projectCodexAccounts[p.path] || 'default') === a.key).length,
+    agents: Object.entries(slotsState).filter(([n, r]) => live[n] && isCodexRec(r) && (r.account || 'default') === a.key).length,
+    loginOpen: !!live[codexLoginSession(a.key)],
+  };
+}
+app.post('/api/codex-accounts', wrap(async (req, res) => {
+  const base = String((req.body && req.body.label) || '').trim();
+  if (!base) return res.status(400).json({ error: 'nom du compte manquant' });
+  let key = base.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24) || 'compte';
+  if (key === 'default' || config.codexAccounts.some((a) => a.key === key)) key += '-' + crypto.randomBytes(2).toString('hex');
+  const a = { key, label: base };
+  codex.linkShared(a);
+  config.codexAccounts.push(a);
   saveConfig();
-  res.json(config.accountSwitch);
+  res.json(a);
+}));
+app.patch('/api/codex-accounts/:key', wrap(async (req, res) => {
+  const a = config.codexAccounts.find((x) => x.key === req.params.key);
+  if (!a) return res.status(404).json({ error: 'compte inconnu' });
+  const label = String((req.body && req.body.label) || '').trim();
+  if (label) { a.label = label; saveConfig(); }
+  res.json(a);
+}));
+app.delete('/api/codex-accounts/:key', wrap(async (req, res) => {
+  const key = req.params.key;
+  const a = config.codexAccounts.find((x) => x.key === key);
+  if (!a || key === 'default') return res.status(400).json({ error: 'compte introuvable ou non supprimable' });
+  const live = await listSessions();
+  if (Object.entries(slotsState).some(([n, r]) => isCodexRec(r) && r.account === key && live[n])) return res.status(409).json({ error: 'des agents Codex tournent encore avec ce compte' });
+  try { await tmux('kill-session', '-t', '=' + codexLoginSession(key)); } catch {}
+  await codex.removeHome(a);
+  config.codexAccounts = config.codexAccounts.filter((x) => x.key !== key);
+  for (const [p, k] of Object.entries(config.projectCodexAccounts)) if (k === key) delete config.projectCodexAccounts[p];
+  saveConfig();
+  codex.forgetUsage(key);
+  res.json({ ok: true });
+}));
+app.post('/api/codex-accounts/:key/login', wrap(async (req, res) => {
+  const a = config.codexAccounts.find((x) => x.key === req.params.key);
+  if (!a) return res.status(404).json({ error: 'compte inconnu' });
+  if (!(await codex.detect()).installed) return res.status(400).json({ error: 'Codex CLI introuvable sur le serveur' });
+  const name = codexLoginSession(a.key);
+  if (!(await hasSession(name))) {
+    const cols = Math.max(40, Math.min(300, Number(req.body && req.body.cols) || 100));
+    const rows = Math.max(10, Math.min(100, Number(req.body && req.body.rows) || 30));
+    codex.linkShared(a);
+    await tmux('new-session', '-d', '-s', name, '-c', HOME, '-x', String(cols), '-y', String(rows), ...codex.envOf(a), 'bash', '-lc', codex.loginScript());
+  }
+  codex.forgetUsage(a.key);
+  res.json({ ok: true, session: name });
+}));
+app.delete('/api/codex-accounts/:key/login', wrap(async (req, res) => {
+  const key = req.params.key;
+  if (!config.codexAccounts.some((a) => a.key === key)) return res.status(404).json({ error: 'compte inconnu' });
+  try { await tmux('kill-session', '-t', '=' + codexLoginSession(key)); } catch {}
+  codex.forgetUsage(key);
+  res.json({ ok: true });
+}));
+// Lien et code d'une connexion en cours, lus sur l'écran de sa session tmux (-J recolle les lignes coupées par la largeur
+// du terminal) : la fenêtre de connexion les affiche avec un bouton Copier, car copier dans le terminal xterm ne marche pas
+// partout (certaines applis de bureau). login = clé d'un compte Claude, « cx:<clé> » (Codex) ou « gh ».
+app.get('/api/login-info', wrap(async (req, res) => {
+  const login = String(req.query.login || '');
+  const cx = login.startsWith('cx:'), key = cx ? login.slice(3) : login;
+  if (cx ? !config.codexAccounts.some((a) => a.key === key) : key !== 'gh' && !config.accounts.some((a) => a.key === key)) return res.status(404).json({ error: 'compte inconnu' });
+  const name = cx ? codexLoginSession(key) : loginSession(key);
+  let screen = '';
+  try { screen = await tmux('capture-pane', '-p', '-J', '-S', '-300', '-t', '=' + name + ':'); } catch { return res.json({ running: false, url: null, code: null }); }
+  screen = screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  const urls = [...screen.matchAll(/https?:\/\/[^\s"'<>]+/g)].map((m) => m[0].replace(/[.,;)\]]+$/, ''));
+  // Le lien utile : celui de connexion (OAuth Claude, page device de Codex ou GitHub), sinon le dernier affiché
+  const url = urls.find((u) => /oauth|authorize|\/device|login/i.test(u)) || urls[urls.length - 1] || null;
+  // Code à usage unique affiché (Codex, GitHub) : XXXX-XXXX ; Claude n'en affiche pas (on colle celui du navigateur)
+  const codes = [...screen.matchAll(/\b([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/g)].map((m) => m[1]);
+  res.json({ running: true, url, code: codes.length ? codes[codes.length - 1] : null });
+}));
+
+// Compte Codex par défaut des nouveaux agents Codex d'un projet
+app.post('/api/projects/:id/codex-account', withProject(async (req, res, p) => {
+  const key = req.body && req.body.account;
+  if (!config.codexAccounts.some((a) => a.key === key)) return res.status(400).json({ error: 'compte inconnu' });
+  if (key === 'default') delete config.projectCodexAccounts[p.path]; else config.projectCodexAccounts[p.path] = key;
+  saveConfig();
+  res.json({ ok: true, account: key });
 }));
 
 // ---------- dépôts : GitHub (via gh) et URL git ----------
@@ -769,6 +1069,92 @@ app.get('/api/repos', wrap(async (req, res) => {
   })).sort((a, b) => b.updatedAt - a.updatedAt);
   ghCache = { at: Date.now(), data };
   res.json(data);
+}));
+
+// Invitations en attente : un dépôt où le compte est invité n'apparaît dans /api/repos qu'une fois l'invitation
+// acceptée. On les liste pour les accepter d'ici, sans passer par github.com.
+const ghErr = (e) => (e.stderr || e.message || '').trim().split('\n').filter(Boolean).pop() || 'échec';
+app.get('/api/repos/invitations', wrap(async (req, res) => {
+  let rows = [];
+  try {
+    const jq = '.[] | {id, name: .repository.full_name, description: .repository.description, private: .repository.private, inviter: .inviter.login, permissions, createdAt: .created_at, expired}';
+    const out = await run('gh', ['api', '--paginate', 'user/repository_invitations?per_page=100', '--jq', jq], { timeout: 30000 });
+    rows = out.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch (e) { return res.status(502).json({ error: 'gh : ' + ghErr(e) }); }
+  res.json(rows.map((r) => ({
+    id: r.id, name: r.name, description: r.description || '', private: !!r.private, inviter: r.inviter || '',
+    permissions: r.permissions || '', createdAt: Date.parse(r.createdAt) || 0, expired: !!r.expired,
+  })));
+}));
+app.post('/api/repos/invitations/:id/accept', wrap(async (req, res) => {
+  const id = String(req.params.id);
+  if (!/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'invitation invalide' });
+  try { await run('gh', ['api', '-X', 'PATCH', 'user/repository_invitations/' + id], { timeout: 30000 }); }
+  catch (e) { return res.status(502).json({ error: 'invitation : ' + ghErr(e) }); }
+  ghCache.at = 0; // le dépôt rejoint la liste dès le prochain chargement
+  res.json({ ok: true });
+}));
+
+// Bouton « Inviter » d'un projet : ajoute ton acolyte comme collaborateur GitHub du dépôt (remote origin) en un clic.
+// L'acolyte = config.invitee, sinon le collaborateur direct le plus fréquent sur tes propres dépôts. Le pseudo n'est
+// jamais pris dans la requête : une page tierce ne peut pas faire inviter quelqu'un d'autre.
+const GH_LOGIN = /^[a-zA-Z\d](?:[a-zA-Z\d-]{0,38})$/;
+let inviteeCache = { at: 0, login: null };
+async function defaultInvitee() {
+  const fixed = String(config.invitee || '').trim().replace(/^@/, '');
+  if (fixed) return GH_LOGIN.test(fixed) ? fixed : null;
+  if (Date.now() - inviteeCache.at < 3600000) return inviteeCache.login;
+  let login = null, ttl = 3600000;
+  try {
+    const query = 'query { viewer { login repositories(first: 100, ownerAffiliations: OWNER, orderBy: {field: PUSHED_AT, direction: DESC}) { nodes { collaborators(affiliation: DIRECT, first: 30) { nodes { login } } } } } }';
+    const jq = '.data.viewer as $v | [$v.repositories.nodes[] | (.collaborators.nodes // [])[] | .login | select(. != $v.login)] | group_by(.) | sort_by(-length) | (.[0][0] // "")';
+    const out = (await run('gh', ['api', 'graphql', '-f', 'query=' + query, '--jq', jq], { timeout: 30000 })).trim();
+    login = GH_LOGIN.test(out) ? out : null;
+  } catch { ttl = 60000; } // gh absent ou non connecté : on réessaie dans une minute
+  inviteeCache = { at: Date.now() - 3600000 + ttl, login };
+  return login;
+}
+async function githubRepoOf(dir) {
+  // origin si c'est un dépôt GitHub, sinon le premier remote GitHub (certains projets nomment leur remote autrement)
+  try {
+    let first = null;
+    for (const line of (await run('git', ['-C', dir, 'remote', '-v'], { timeout: 5000 })).split('\n')) {
+      const [name, url] = line.split(/\s+/);
+      const m = url && url.match(/github\.com[:/]+([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/);
+      if (!m) continue;
+      if (name === 'origin') return m[1] + '/' + m[2];
+      first = first || m[1] + '/' + m[2];
+    }
+    return first;
+  } catch { return null; }
+}
+// state : none (pas de dépôt GitHub ou pas d'acolyte) · invitable · pending (invitation envoyée) · member (a déjà
+// accès) · noadmin (le compte gh n'a pas les droits d'inviter sur ce dépôt)
+const inviteCache = new Map(); // chemin du projet -> { at, data }
+async function inviteState(dir, fresh) {
+  const c = inviteCache.get(dir);
+  if (!fresh && c && Date.now() - c.at < 60000) return c.data;
+  const data = { invitee: null, repo: await githubRepoOf(dir), state: 'none' };
+  if (data.repo) data.invitee = await defaultInvitee();
+  if (data.repo && data.invitee) {
+    const [member, pending] = await Promise.all([
+      run('gh', ['api', '--silent', `repos/${data.repo}/collaborators/${data.invitee}`], { timeout: 20000 }).then(() => true, () => false),
+      run('gh', ['api', '--paginate', `repos/${data.repo}/invitations?per_page=100`, '--jq', '.[] | .invitee.login // empty'], { timeout: 20000 }).then((o) => o.split('\n').filter(Boolean), () => null),
+    ]);
+    data.state = member ? 'member' : !pending ? 'noadmin' : pending.some((l) => l.toLowerCase() === data.invitee.toLowerCase()) ? 'pending' : 'invitable';
+  }
+  inviteCache.set(dir, { at: Date.now(), data });
+  return data;
+}
+app.get('/api/projects/:id/invite', withProject(async (req, res, p) => res.json(await inviteState(p.path))));
+app.post('/api/projects/:id/invite', withProject(async (req, res, p) => {
+  const st = await inviteState(p.path, true);
+  if (st.state === 'member' || st.state === 'pending') return res.json(st);
+  if (st.state !== 'invitable') return res.status(409).json({ error: st.state === 'noadmin' ? `il faut être admin de ${st.repo} pour inviter` : 'ce projet n\'a pas de dépôt GitHub' });
+  // sans paramètre « permission » : accès en écriture, le défaut de GitHub (le seul possible sur un dépôt personnel)
+  try { await run('gh', ['api', '--silent', '-X', 'PUT', `repos/${st.repo}/collaborators/${st.invitee}`], { timeout: 30000 }); }
+  catch (e) { return res.status(502).json({ error: 'invitation : ' + ghErr(e) }); }
+  res.json(await inviteState(p.path, true));
 }));
 
 const cloning = new Set();
@@ -969,7 +1355,8 @@ async function voiceContext(currentId) {
       const att = await readAttention(n);
       const state = now - s.activity < 3500 ? 'busy (travaille)' : att ? (att.kind === 'permission' ? 'perm (attend une autorisation / réponse)' : att.kind === 'question' ? `ask (pose une question : ${(att.message || '').slice(0, 200)})` : 'done (a fini, attend une consigne)') : 'idle';
       const tail = await paneTail(n);
-      lines.push(`- agent ${i + 1} (slot ${i}) : ${state}${s.command && s.command !== 'claude' ? ` [${s.command}]` : ''}`);
+      const rec = slotsState[n], task = rec ? await taskOf(rec.project, currentSessionId(n, rec)) : null;
+      lines.push(`- agent ${i + 1} (slot ${i}) : ${state}${s.command && s.command !== 'claude' ? ` [${s.command}]` : ''}${task ? ` — consigne : ${task.text.slice(0, 160)}` : ''}`);
       if (tail) lines.push('  terminal :', ...tail.split('\n').map((l) => '    ' + l));
     }
   }
@@ -1017,7 +1404,7 @@ app.post('/api/voice/dispatch', wrap(async (req, res) => {
     const name = sessionName(p.id, slot);
     const sid = crypto.randomUUID();
     const cmd = `${commandOf('claude')} --session-id ${sid}${instruction ? ' ' + shq(instruction) : ''}`;
-    const { account } = await pickAccount(projectAccount(p.path));
+    const account = projectAccount(p.path);
     await spawnSlot(name, p.path, cmd, req.body || {}, account);
     slotsState[name] = { project: p.path, slot, cmdKey: 'claude', sessionId: sid, account: account.key, stopped: false, startedAt: Date.now() };
     writeSessionFile(name, sid); saveSlots();
@@ -1027,6 +1414,112 @@ app.post('/api/voice/dispatch', wrap(async (req, res) => {
   }
   if (p) { out.projectId = p.id; out.projectName = p.name; }
   res.json(out);
+}));
+
+// ---------- Main : routes de la commande bin/deck ----------
+// État d'un emplacement, calculé comme la pastille du navigateur
+const agentState = (s, att, now) => (!s ? 'off' : now - s.activity < 3500 ? 'busy' : att ? ({ permission: 'perm', question: 'ask' }[att.kind] || 'attn') : 'idle');
+async function agentInfo(p, slot, live, now) {
+  const name = sessionName(p.id, slot), s = live[name], rec = slotsState[name];
+  const sid = rec && currentSessionId(name, rec);
+  const att = s ? codexAttention(s, await readAttention(name)) : null;
+  const task = s && sid ? await taskOf(rec.project, sid) : null;
+  return {
+    n: slot === MAIN_SLOT ? 'main' : slot + 1, slot, running: !!s, state: agentState(s, att, now),
+    command: s ? s.command : null, agent: s ? agentKind(rec, s) : rec && rec.agent === 'codex' ? 'codex' : null, task: task ? task.text : null, since: s ? s.activity : null,
+    attention: att ? { kind: att.kind, at: att.at, message: att.message || '' } : null,
+    resumable: !s && !!sid && !(rec && rec.stopped), name: s ? team.nameOf(name) : null,
+  };
+}
+app.get('/api/projects/:id/agents', withProject(async (req, res, p) => {
+  const live = await listSessions(), now = Date.now();
+  const agents = [];
+  for (let i = 0; i < slotsOf(p.path); i++) agents.push(await agentInfo(p, i, live, now));
+  res.json({ project: { id: p.id, name: p.name, path: p.path }, now, main: await agentInfo(p, MAIN_SLOT, live, now), agents });
+}));
+
+// Derniers échanges d'une conversation, lus dans le transcript : demandes reçues et réponses texte de l'agent
+async function lastExchanges(project, sid, n) {
+  if (codex.isCodexSid(sid)) { const cx = await codex.findRollout(sid, config.codexAccounts); return cx ? codex.exchanges(cx.file, n) : { items: [] }; }
+  const fp = transcriptPath(project, sid);
+  let text;
+  try { text = (await readSlice(fp, true, 1024 * 1024)).text; } catch { return { items: [] }; }
+  const items = [];
+  const textOf = (c) => (typeof c === 'string' ? c : Array.isArray(c) ? c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n') : '');
+  for (const l of text.split('\n')) {
+    if (!l.includes('"type":"user"') && !l.includes('"type":"assistant"')) continue;
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    if (j.isSidechain || j.isMeta || !j.message) continue;
+    const t = textOf(j.message.content).trim();
+    if (!t || (j.type === 'user' && (t.startsWith('<') || /^This session is being continued/.test(t)))) continue;
+    const prev = items[items.length - 1];
+    const role = j.type === 'user' ? 'demande' : 'agent';
+    if (prev && prev.role === role && role === 'agent') { prev.text += '\n\n' + t; prev.at = j.timestamp; continue; }
+    items.push({ role, at: j.timestamp, text: t });
+  }
+  return { items: items.slice(-n).map((x) => ({ ...x, text: x.text.length > 6000 ? '…' + x.text.slice(-6000) : x.text })) };
+}
+app.get('/api/projects/:id/slots/:slot/read', withProject(async (req, res, p) => {
+  const slot = Number(req.params.slot);
+  if (!validSlot(p, slot)) return res.status(400).json({ error: 'emplacement invalide' });
+  const name = sessionName(p.id, slot);
+  if (req.query.mode === 'screen') {
+    if (!(await hasSession(name))) return res.status(409).json({ error: 'cet agent ne tourne pas' });
+    const lines = Math.max(10, Math.min(2000, Number(req.query.lines) || 80));
+    const out = await tmux('capture-pane', '-p', '-J', '-t', '=' + name + ':', '-S', String(-lines));
+    return res.json({ screen: out.split('\n').map((l) => l.replace(/\s+$/, '')).join('\n').replace(/\n{3,}/g, '\n\n').trim() });
+  }
+  const rec = slotsState[name], sid = rec && currentSessionId(name, rec);
+  if (!sid) return res.status(404).json({ error: 'aucune conversation dans cet emplacement' });
+  res.json(await lastExchanges(rec.project, sid, Math.max(1, Math.min(40, Number(req.query.n) || 4))));
+}));
+
+// Écrire dans le terminal d'un agent comme l'utilisateur : une ligne est tapée, plusieurs lignes sont collées (collage
+// « bracketed », que Claude Code garde en un seul message), puis Entrée. Préfixe [Main] pour que l'agent et
+// l'utilisateur sachent d'où ça vient.
+async function typeInto(name, text) {
+  const t = '=' + name + ':';
+  if (text.includes('\n')) {
+    const b = 'deck_' + name;
+    await tmux('set-buffer', '-b', b, '--', text);
+    await tmux('paste-buffer', '-p', '-d', '-b', b, '-t', t);
+  } else await tmux('send-keys', '-t', t, '-l', text);
+  // laisse le TUI absorber le texte avant Entrée ; Codex ignore une Entrée qui suit de trop près une frappe rapide (anti-collage)
+  const cx = isCodexRec(slotsState[name]);
+  await new Promise((r) => setTimeout(r, cx ? 500 : 250));
+  await tmux('send-keys', '-t', t, 'Enter');
+  // Codex (0.177, vu en test le 2026-12-13) : juste après une reprise, la première Entrée est parfois avalée et le texte
+  // reste dans la zone de saisie. On regarde la zone de saisie (entre les deux derniers traits horizontaux de l'écran)
+  // et on rappuie sur Entrée tant que le début du message y est encore.
+  if (!cx) return;
+  const probe = text.split('\n')[0].trim().slice(0, 24);
+  for (let i = 0; i < 3 && probe; i++) {
+    await new Promise((r) => setTimeout(r, 900));
+    let lines;
+    try { lines = (await tmux('capture-pane', '-p', '-t', t)).split('\n'); } catch { return; }
+    const rules = lines.map((l, k) => (/^\s*─{20,}\s*$/.test(l) ? k : -1)).filter((k) => k >= 0);
+    if (rules.length < 2) return;
+    const box = lines.slice(rules[rules.length - 2] + 1, rules[rules.length - 1]).join(' ');
+    if (!box.includes(probe)) return;
+    await tmux('send-keys', '-t', t, 'Enter');
+  }
+}
+app.post('/api/projects/:id/slots/:slot/send', withProject(async (req, res, p) => {
+  const slot = Number(req.params.slot);
+  if (!(slot >= 0 && slot < slotsOf(p.path))) return res.status(400).json({ error: 'emplacement invalide' });
+  const name = sessionName(p.id, slot);
+  if (!(await hasSession(name))) return res.status(409).json({ error: `l'agent ${slot + 1} ne tourne pas` });
+  const keys = req.body && req.body.keys;
+  if (Array.isArray(keys) && keys.length) {
+    if (!keys.every((k) => /^[\w-]{1,16}$/.test(String(k)))) return res.status(400).json({ error: 'touche invalide' });
+    await tmux('send-keys', '-t', '=' + name + ':', ...keys.map(String));
+  } else {
+    const text = String((req.body && req.body.text) || '').replace(/\r/g, '').trim();
+    if (!text) return res.status(400).json({ error: 'texte vide' });
+    await typeInto(name, '[Main] ' + text);
+  }
+  await clearAttention(name);
+  res.json({ ok: true });
 }));
 
 // Compte utilisé par défaut pour les agents d'un projet (les agents déjà lancés ne changent pas)
@@ -1041,14 +1534,39 @@ app.post('/api/projects/:id/account', withProject(async (req, res, p) => {
 
 app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) => {
   const slot = Number(req.params.slot);
-  if (!(slot >= 0 && slot < slotsOf(p.path))) return res.status(400).json({ error: 'slot invalide' });
+  if (!validSlot(p, slot)) return res.status(400).json({ error: 'slot invalide' });
   const name = sessionName(p.id, slot);
   if (await hasSession(name)) return res.json({ ok: true, existing: true });
   let key = (req.body && req.body.cmd) || config.commands[0].key;
+  if (slot === MAIN_SLOT && key !== 'continue') key = 'orchestrator';
+  if (slot !== MAIN_SLOT && key === 'orchestrator') key = config.commands[0].key;
   const rec = slotsState[name];
   const prevSid = rec && currentSessionId(name, rec);
   let cmd, sid = null;
-  if (key === 'continue' && prevSid) {
+  const instruction = String((req.body && req.body.instruction) || '').trim();
+  // Codex : nouvelle conversation, ou « Reprendre » d'un emplacement Codex. Son ID n'existe qu'au premier tour (hook
+  // SessionStart) : on efface l'ancien pour ne pas reprendre la conversation précédente de l'emplacement par erreur.
+  const codexResume = key === 'continue' && prevSid && isCodexRec(rec) && (await codex.findRollout(prevSid, config.codexAccounts));
+  if (slot !== MAIN_SLOT && (key === 'codex' || (key === 'continue' && isCodexRec(rec)))) {
+    const kinfo = await codex.detect();
+    if (!kinfo.installed) return res.status(400).json({ error: 'Codex CLI introuvable sur le serveur (npm i -g @openai/codex)' });
+    let promptFile;
+    if (instruction && !codexResume) {
+      promptFile = path.join(DATA, 'briefs', 'codex-' + crypto.randomUUID() + '.md');
+      await fsp.mkdir(path.dirname(promptFile), { recursive: true });
+      await fsp.writeFile(promptFile, '[Main] ' + instruction);
+    }
+    const account = req.body && req.body.codexAccount ? getCodexAccount(req.body.codexAccount) : codexResume ? getCodexAccount(codexResume.account) : projectCodexAccount(p.path);
+    if (account.key !== 'default') codex.linkShared(account);
+    if (codexResume) sid = prevSid; else await fsp.unlink(path.join(SESS_DIR, name)).catch(() => {});
+    await spawnSlot(name, p.path, codexCmd(p.path, codexResume ? { resume: sid } : { promptFile }), req.body, account, 'codex');
+    if (autoState.suppressed.includes(p.path)) { autoState.suppressed = autoState.suppressed.filter((x) => x !== p.path); saveAuto(); }
+    slotsState[name] = { project: p.path, slot, agent: 'codex', cmdKey: 'codex', sessionId: sid, account: account.key, stopped: false, startedAt: Date.now() };
+    saveSlots();
+    return res.json({ ok: true, agent: 'codex', account: account.key, slot });
+  }
+  if (key === 'codex') key = 'orchestrator'; // le Main reste un Claude (outils restreints par --disallowedTools)
+  if (key === 'continue' && prevSid && !isCodexRec(rec)) {
     // « Reprendre » : rouvre la conversation de CET emplacement, avec les mêmes options qu'avant
     key = rec.cmdKey === 'continue' ? 'claude' : rec.cmdKey;
     sid = prevSid;
@@ -1056,16 +1574,24 @@ app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) 
   } else {
     cmd = commandOf(key);
     if (key !== 'continue' && /^claude\b/.test(cmd)) { sid = crypto.randomUUID(); cmd += ` --session-id ${sid}`; }
+    // Consigne de départ (deck start) : passée en premier message, via un fichier (plusieurs lignes, guillemets)
+    if (instruction && sid) {
+      const f = path.join(DATA, 'briefs', sid + '.md');
+      await fsp.mkdir(path.dirname(f), { recursive: true });
+      await fsp.writeFile(f, '[Main] ' + instruction);
+      cmd += ` "$(cat ${shq(f)})"`;
+    }
   }
-  // Compte choisi explicitement dans l'emplacement : respecté. Sinon celui du projet, avec bascule auto éventuelle.
-  const explicit = req.body && req.body.account && req.body.account !== projectAccount(p.path).key;
-  const { account, switched } = explicit ? { account: getAccount(req.body.account), switched: false } : await pickAccount(projectAccount(p.path));
+  // Compte choisi explicitement dans l'emplacement : respecté. Pour une reprise, celui qui détient la conversation.
+  // Sinon celui du projet. Jamais de bascule automatique.
+  const account = req.body && req.body.account ? getAccount(req.body.account) : (sid && transcriptAccount(p.path, sid)) || projectAccount(p.path);
   await spawnSlot(name, p.path, cmd, req.body, account);
   if (autoState.suppressed.includes(p.path)) { autoState.suppressed = autoState.suppressed.filter((x) => x !== p.path); saveAuto(); }
   slotsState[name] = { project: p.path, slot, cmdKey: key, sessionId: sid, account: account.key, stopped: false, startedAt: Date.now() };
   if (sid) writeSessionFile(name, sid);
+  if (slot === MAIN_SLOT) noteOrch(sid);
   saveSlots();
-  res.json({ ok: true, account: account.key, switched });
+  res.json({ ok: true, account: account.key, slot });
 }));
 
 // Arrêt voulu d'un agent : tue la session tmux, pas de reprise auto de cette conversation.
@@ -1094,6 +1620,19 @@ async function renameSlot(x, y, slot) {
   if (slotsState[x]) { slotsState[y] = { ...slotsState[x], slot }; delete slotsState[x]; }
   if (voiceTargets.has(x)) { voiceTargets.set(y, voiceTargets.get(x)); voiceTargets.delete(x); }
 }
+// Consigne affichée dans l'en-tête de l'agent : texte libre, vide pour revenir à la première demande de la conversation
+app.post('/api/projects/:id/slots/:slot/task', withProject(async (req, res, p) => {
+  const name = sessionName(p.id, Number(req.params.slot));
+  const rec = slotsState[name];
+  const sid = rec && currentSessionId(name, rec);
+  if (!sid) return res.status(400).json({ error: 'aucune conversation dans cet emplacement' });
+  const text = taskText(req.body && req.body.text);
+  const t = (tasksState[sid] ||= {});
+  if (text) t.manual = text; else delete t.manual;
+  saveTasks();
+  res.json({ ok: true, task: await taskOf(rec.project, sid) });
+}));
+
 app.post('/api/projects/:id/slots/:slot/move', withProject(async (req, res, p) => {
   const from = Number(req.params.slot), to = Number(req.body && req.body.to);
   const n = slotsOf(p.path);
@@ -1148,7 +1687,15 @@ app.post('/api/projects/:id/autoresume', withProject(async (req, res, p) => {
     const pick = (recent.length ? recent : cands.slice(0, 1)).slice(0, Math.min(ar.max, names.length));
     const started = [];
     for (let i = 0; i < pick.length; i++) {
-      const { account } = await pickAccount(projectAccount(p.path));
+      if (pick[i].agent === 'codex') {
+        const account = getCodexAccount(pick[i].account);
+        await spawnSlot(names[i], p.path, codexCmd(p.path, { resume: pick[i].sid }), req.body || {}, account, 'codex');
+        slotsState[names[i]] = { project: p.path, slot: i, agent: 'codex', cmdKey: 'codex', sessionId: pick[i].sid, account: account.key, stopped: false, startedAt: Date.now() };
+        writeSessionFile(names[i], pick[i].sid);
+        started.push(i);
+        continue;
+      }
+      const account = getAccount(pick[i].account);
       await spawnSlot(names[i], p.path, resumeCmd('claude', pick[i].sid, p.path), req.body || {}, account);
       slotsState[names[i]] = { project: p.path, slot: i, cmdKey: 'claude', sessionId: pick[i].sid, account: account.key, stopped: false, startedAt: Date.now() };
       writeSessionFile(names[i], pick[i].sid);
@@ -1322,12 +1869,18 @@ async function onTerminal(ws, url) {
   let name, cwd;
   const loginKey = url.searchParams.get('login');
   if (loginKey) {
-    if (loginKey !== 'gh' && !config.accounts.some((a) => a.key === loginKey)) return ws.close(4004, 'introuvable');
-    name = loginSession(loginKey); cwd = HOME;
+    if (loginKey.startsWith('cx:')) {
+      if (!config.codexAccounts.some((a) => a.key === loginKey.slice(3))) return ws.close(4004, 'introuvable');
+      name = codexLoginSession(loginKey.slice(3));
+    } else {
+      if (loginKey !== 'gh' && !config.accounts.some((a) => a.key === loginKey)) return ws.close(4004, 'introuvable');
+      name = loginSession(loginKey);
+    }
+    cwd = HOME;
   } else {
     const p = await getProject(url.searchParams.get('project'));
     const slot = Number(url.searchParams.get('slot'));
-    if (!p || !(slot >= 0 && slot < slotsOf(p.path))) return ws.close(4004, 'introuvable');
+    if (!p || !validSlot(p, slot)) return ws.close(4004, 'introuvable');
     name = sessionName(p.id, slot); cwd = fs.existsSync(p.path) ? p.path : HOME;
   }
   if (!(await hasSession(name))) return ws.close(4010, 'pas de session');
