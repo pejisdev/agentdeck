@@ -765,6 +765,11 @@ async function pollStatus() {
   try {
     const r = await api('/api/status');
     S.now = r.now; S.status = r.sessions; S.resumable = r.resumable || {};
+    // Un agent lancé au-delà de la grille (le Main ajoute un emplacement avec deck start) : la grille s'agrandit
+    for (const p of S.projects) {
+      const top = Math.max(-1, ...Object.keys(S.status[p.id] || {}).map(Number).filter((i) => i !== MAIN_SLOT && i < (S.cfg?.maxSlots || 24)));
+      if (top + 1 > slotsOf(p.id)) { p.slots = top + 1; const d = S.decks.get(p.id); if (d) d.setSlots(p.slots); }
+    }
     // Agents qui passent en « à toi » (hook Stop / permission) hors du projet affiché : point bleu + notification
     for (const p of S.projects) {
       for (const i of [...Array(slotsOf(p.id)).keys(), MAIN_SLOT]) {

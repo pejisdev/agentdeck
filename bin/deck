@@ -17,7 +17,8 @@ const HELP = `deck — piloter les agents du projet
   deck read N --screen [--lines 80]   écran brut de son terminal
   deck send N "texte"          écrit à l'agent N (préfixe [Main]) ; "-" lit le texte sur l'entrée standard
   deck key N 1 [Enter …]       touches brutes (menu de permission, choix numéroté, Escape)
-  deck start "consigne" [--slot N] [--codex]   lance un nouvel agent (Claude, ou Codex avec --codex) avec cette consigne
+  deck start "consigne" [--slot N] [--codex]   lance un nouvel agent (Claude, ou Codex avec --codex) avec cette consigne ;
+                                               ajoute un emplacement si tous sont pris (24 au plus)
   deck wait [N …] [--timeout 3600]    attend qu'un agent finisse ou bloque (à lancer en arrière-plan)
   deck stop N                  arrête l'agent N
 Options : --project <id|nom>`;
@@ -125,22 +126,30 @@ async function cmdKey(id, pos) {
 async function cmdStart(id, pos, opt) {
   let instruction = pos.join(' ');
   if (instruction === '-' || (!instruction && !process.stdin.isTTY)) instruction = fs.readFileSync(0, 'utf8');
-  const r = await request('GET', `/api/projects/${id}/agents`);
-  let slot;
-  if (opt.slot) {
-    slot = slotOf(opt.slot);
-    if (!r.agents[slot]) throw new Error(`l'agent ${opt.slot} n'existe pas (${r.agents.length} emplacements)`);
-    if (r.agents[slot].running) throw new Error(`l'agent ${opt.slot} tourne déjà : deck send ${opt.slot} "…"`);
-  } else {
-    // Emplacement libre sans conversation à reprendre d'abord, pour ne pas écraser une reprise possible
-    const free = r.agents.filter((a) => !a.running);
-    const pick = free.find((a) => !a.resumable) || free[0];
-    if (!pick) throw new Error(`les ${r.agents.length} emplacements sont occupés : agrandis la grille (+ dans l'en-tête) ou réutilise un agent avec deck send`);
-    slot = pick.slot;
-  }
   const cmd = opt.codex ? 'codex' : 'claude';
-  await request('POST', `/api/projects/${id}/slots/${slot}/start`, { cmd, instruction: instruction.trim() || undefined });
-  console.log(`Agent ${slot + 1} (${cmd === 'codex' ? 'Codex' : 'Claude'}) lancé${instruction.trim() ? ' avec la consigne' : ''}.`);
+  // Un autre `deck start` peut prendre le même emplacement entre la lecture et le lancement : on en choisit un autre
+  for (let attempt = 0; ; attempt++) {
+    const r = await request('GET', `/api/projects/${id}/agents`);
+    let slot;
+    if (opt.slot) {
+      slot = slotOf(opt.slot);
+      if (!r.agents[slot]) throw new Error(`l'agent ${opt.slot} n'existe pas (${r.agents.length} emplacements)`);
+      if (r.agents[slot].running) throw new Error(`l'agent ${opt.slot} tourne déjà : deck send ${opt.slot} "…"`);
+    } else {
+      // Emplacement libre sans conversation à reprendre d'abord (un agent arrêté par deck stop en fait partie) ; sinon
+      // un emplacement de plus ; en dernier recours, un emplacement dont la conversation interrompue reste à reprendre.
+      const free = r.agents.filter((a) => !a.running);
+      const pick = free.find((a) => !a.resumable);
+      if (pick) slot = pick.slot;
+      else {
+        try { slot = (await request('POST', `/api/projects/${id}/slots/add`)).slot; }
+        catch (e) { if (!free[0]) throw e; slot = free[0].slot; }
+      }
+    }
+    const res = await request('POST', `/api/projects/${id}/slots/${slot}/start`, { cmd, instruction: instruction.trim() || undefined });
+    if (!res.existing) { console.log(`Agent ${slot + 1} (${cmd === 'codex' ? 'Codex' : 'Claude'}) lancé${instruction.trim() ? ' avec la consigne' : ''}.`); return; }
+    if (opt.slot || attempt >= 4) throw new Error(`l'agent ${slot + 1} vient d'être lancé par ailleurs, consigne non envoyée : relance deck start`);
+  }
 }
 
 async function cmdStop(id, pos) {

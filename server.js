@@ -1532,7 +1532,15 @@ app.post('/api/projects/:id/account', withProject(async (req, res, p) => {
   res.json({ ok: true, account: key });
 }));
 
-app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) => {
+// Lancements d'un même projet un par un : deux `deck start` simultanés ne peuvent pas viser le même emplacement neuf
+// (le second voit la session déjà créée et répond existing)
+const startLocks = new Map();
+function underStartLock(id, fn) {
+  const run = (startLocks.get(id) || Promise.resolve()).then(() => fn());
+  startLocks.set(id, run.catch(() => {}));
+  return run;
+}
+app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) => underStartLock(p.id, async () => {
   const slot = Number(req.params.slot);
   if (!validSlot(p, slot)) return res.status(400).json({ error: 'slot invalide' });
   const name = sessionName(p.id, slot);
@@ -1592,7 +1600,7 @@ app.post('/api/projects/:id/slots/:slot/start', withProject(async (req, res, p) 
   if (slot === MAIN_SLOT) noteOrch(sid);
   saveSlots();
   res.json({ ok: true, account: account.key, slot });
-}));
+})));
 
 // Arrêt voulu d'un agent : tue la session tmux, pas de reprise auto de cette conversation.
 // Et si plus rien ne tourne dans le projet, on n'y relance plus rien tant que tu n'y démarres pas un agent toi-même.
@@ -1665,6 +1673,17 @@ app.post('/api/projects/:id/slots', withProject(async (req, res, p) => {
   saveConfig();
   await discoverProjects(true);
   res.json({ ok: true, slots: count });
+}));
+
+// Un emplacement de plus (comme le + de l'en-tête), pour `deck start` quand tout est pris. Compté et enregistré sans
+// attente : deux appels simultanés reçoivent deux emplacements différents. Jamais de retrait automatique (renumérotation).
+app.post('/api/projects/:id/slots/add', withProject(async (req, res, p) => {
+  const count = slotsOf(p.path) + 1;
+  if (count > MAX_SLOTS) return res.status(409).json({ error: `le projet a déjà ${MAX_SLOTS} emplacements, le maximum : arrête un agent devenu inutile (deck stop N) ou réutilise-en un (deck send)` });
+  if (count === DEFAULT_SLOTS) delete config.projectSlots[p.path]; else config.projectSlots[p.path] = count;
+  saveConfig();
+  await discoverProjects(true);
+  res.json({ ok: true, slot: count - 1, slots: count });
 }));
 
 app.post('/api/projects/:id/slots/:slot/stop', withProject(async (req, res, p) => {
